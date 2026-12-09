@@ -139,10 +139,9 @@ def test_batch_invariant_log_probs_divide_fp32_logits_by_temperature(temperature
     assert torch.equal(model_output["log_probs"].values(), ref)
 
 
-def test_veomni_engine_config_rejects_batch_invariant():
+def test_veomni_engine_config_accepts_batch_invariant():
     assert VeOmniEngineConfig().batch_invariant is False
-    with pytest.raises(ValueError, match="batch_invariant"):
-        VeOmniEngineConfig(batch_invariant=True)
+    assert VeOmniEngineConfig(batch_invariant=True).batch_invariant is True
 
 
 def test_prepare_model_outputs_runs_with_a_veomni_engine_config(monkeypatch):
