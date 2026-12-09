@@ -108,6 +108,46 @@ def _with_routing_replay_flag(enabled: bool):
     return decorator
 
 
+
+def _extract_images_seqlens_local(data: TensorDict) -> list[int] | None:
+    """Extract per-image patch token counts from a batch's multi_modal_inputs."""
+    if "multi_modal_inputs" not in data.keys():
+        return None
+    mm_list = data["multi_modal_inputs"]
+    if mm_list is None:
+        return None
+    seqlens: list[int] = []
+    for item in mm_list:
+        if isinstance(item, NonTensorData):
+            item = item.data
+        if not isinstance(item, dict):
+            continue
+        if "images_seqlens" in item and item["images_seqlens"] is not None:
+            val = item["images_seqlens"]
+            if isinstance(val, torch.Tensor):
+                seqlens.extend(int(x) for x in val.reshape(-1).tolist())
+            else:
+                seqlens.extend(int(x) for x in val)
+        elif "image_grid_thw" in item and item["image_grid_thw"] is not None:
+            grid = item["image_grid_thw"]
+            if isinstance(grid, torch.Tensor) and grid.numel() > 0:
+                grid_2d = grid.reshape(-1, 3)
+                counts = torch.repeat_interleave(grid_2d[:, 1] * grid_2d[:, 2], grid_2d[:, 0])
+                seqlens.extend(int(x) for x in counts.tolist())
+    return seqlens if seqlens else None
+
+
+def _gather_images_seqlens(data: TensorDict, dp_group) -> list[int] | None:
+    """Extract local images_seqlens and all-gather across DP ranks if distributed."""
+    local_seqlens = _extract_images_seqlens_local(data)
+    if dp_group is not None and torch.distributed.is_initialized():
+        gathered = [None] * torch.distributed.get_world_size(dp_group)
+        torch.distributed.all_gather_object(gathered, local_seqlens, dp_group)
+        flat = [x for xs in gathered if xs for x in xs]
+        return flat if flat else None
+    return local_seqlens
+
+
 class TrainingWorker(Worker, DistProfilerExtension):
     """
     TrainingWorker provides a Tinker-like API (https://thinkingmachines.ai/tinker/) as a RayWorkerGroup
@@ -340,9 +380,15 @@ class TrainingWorker(Worker, DistProfilerExtension):
                 else:
                     global_token_num = None
 
+                if "images_seqlens" in mini_batch_td.keys():
+                    images_seqlens = tu.get(mini_batch_td, key="images_seqlens", default=None)
+                else:
+                    images_seqlens = _gather_images_seqlens(mini_batch_td, self.engine.get_data_parallel_group())
+
                 tu.assign_non_tensor(
                     mini_batch_td,
                     global_token_num=NonTensorData(global_token_num),
+                    images_seqlens=NonTensorData(images_seqlens),
                     update_lr_scheduler=batch_idx == total_num_iterations - 1,
                     disable_auto_offload=True,
                 )
@@ -384,7 +430,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         # global_token_num should be a list of number of tokens of each seq in this batch
         global_token_num = tu.get(data, key="global_token_num")
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
-        images_seqlens = tu.get(data, key="images_seqlens", default=None)
+        if "images_seqlens" in data.keys():
+            images_seqlens = tu.get(data, key="images_seqlens", default=None)
+        else:
+            images_seqlens = _gather_images_seqlens(data, self.engine.get_data_parallel_group())
 
         # inject engineering parameters if not specified
         default_keys = dict(
@@ -439,7 +488,10 @@ class TrainingWorker(Worker, DistProfilerExtension):
         compute_loss = tu.get(data, key="compute_loss", default=True)
         disable_auto_offload = tu.get(data, key="disable_auto_offload", default=False)
         no_lora_adapter = tu.pop(data, key="no_lora_adapter", default=False)
-        images_seqlens = tu.get(data, key="images_seqlens", default=None)
+        if "images_seqlens" in data.keys():
+            images_seqlens = tu.get(data, key="images_seqlens", default=None)
+        else:
+            images_seqlens = _gather_images_seqlens(data, self.engine.get_data_parallel_group())
 
         default_keys = dict(
             use_remove_padding=self.model_config.get("use_remove_padding", True),

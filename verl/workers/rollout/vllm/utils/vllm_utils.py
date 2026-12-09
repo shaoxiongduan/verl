@@ -77,6 +77,7 @@ ENGRAM_MODEL_ARCHITECTURES = frozenset(
     {
         "DeepseekV41ForCausalLM",
         "Qwen4ExpForConditionalGeneration",
+        "Qwen4MoeForConditionalGeneration",
     }
 )
 
@@ -265,10 +266,26 @@ class vLLMColocateWorkerExtension:
         spec = self.model_runner.vllm_config.speculative_config
         return spec.draft_model_config if spec is not None and spec.draft_model_config is not None else None
 
+    def _is_draft_preserved_across_sleep(self) -> bool:
+        """Return whether vLLM sleep mode preserves draft.* weights across level-2 sleep."""
+        model_cfg = getattr(self.model_runner.vllm_config, "model_config", None)
+        patterns = getattr(model_cfg, "sleep_preserve_parameter_names", None) or ()
+        return any(p == "draft.*" or p.startswith("draft.") for p in patterns)
+
     def _use_mtp_drafter_weight_sync(self):
-        """Return whether the vLLM MTP drafter should receive actor weights."""
+        """Return whether the vLLM MTP drafter should receive actor weights.
+
+        When ``sleep_preserve_parameter_names`` preserves ``draft.*``, the MTP
+        drafter remains frozen across level-2 sleep while its shared
+        ``embed_tokens``/``lm_head`` tensors update in-place via the target
+        model reload. Running ``start_reload``/``finish_reload`` on the drafter
+        without actor ``mtp.*`` tensors would zero fused draft weights and fail
+        vLLM direct-reload completeness validation.
+        """
         spec = self.model_runner.vllm_config.speculative_config
-        return spec is not None and spec.method == "mtp" and self._get_drafter_model() is not None
+        if spec is None or spec.method != "mtp" or self._get_drafter_model() is None:
+            return False
+        return not self._is_draft_preserved_across_sleep()
 
     def _iter_all_models(self):
         """Yield models that need weight updates.

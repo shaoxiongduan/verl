@@ -819,6 +819,8 @@ ESTIMATE_FUNC = {
     "qwen3_5_moe_text": _estimate_qwen3_5_flops,
     "qwen4_exp": _estimate_qwen4_exp_flops,
     "qwen4_exp_text": _estimate_qwen4_exp_flops,
+    "qwen4_moe": _estimate_qwen4_exp_flops,
+    "qwen4_moe_text": _estimate_qwen4_exp_flops,
     "deepseek_v3": _estimate_deepseek_v3_flops,
     "minicpmv": _estimate_qwen2_flops,
     "minicpmo": _estimate_qwen2_flops,

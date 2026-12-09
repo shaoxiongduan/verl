@@ -362,6 +362,7 @@ class VeOmniEngine(FSDPEngine):
             hf_export_dtype = getattr(torch, mixed_precision_config.param_dtype)
         else:
             hf_export_dtype = None
+        self._rollout_export_dtype = hf_export_dtype
         self.checkpoint_manager = FSDPCheckpointManager(
             model=self.module,
             optimizer=self.optimizer,
@@ -397,6 +398,15 @@ class VeOmniEngine(FSDPEngine):
             # host, where foreach AdamW materializes a temporary as large as the local fp32
             # parameters at every step; the fused CPU kernel computes the same update in place.
             optimizer_kwargs.setdefault("fused", True)
+        if "state_offload" in optimizer_kwargs:
+            from types import SimpleNamespace
+            optimizer_kwargs["optimizer_config"] = SimpleNamespace(
+                state_offload=optimizer_kwargs.pop("state_offload"),
+                state_offload_device_memory_fraction=float(
+                    optimizer_kwargs.pop("state_offload_device_memory_fraction", 0.5)
+                ),
+                state_offload_pin_memory=bool(optimizer_kwargs.pop("state_offload_pin_memory", True)),
+            )
         optimizer = build_optimizer(module, **optimizer_kwargs)
         get_optimizer_pre_hook = getattr(module, "get_optimizer_pre_hook", None)
         if get_optimizer_pre_hook is not None:
@@ -502,6 +512,17 @@ class VeOmniEngine(FSDPEngine):
             freeze_ple_embeddings=self.engine_config.freeze_ple_embeddings,
             frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
         )
+        if not self.engine_config.mixed_precision:
+            def _cast_moe_input_to_weight_dtype(mod, args):
+                w = getattr(mod, "gate_up_proj", None)
+                if w is not None and args and isinstance(args[0], torch.Tensor) and args[0].dtype != w.dtype:
+                    return (args[0].to(w.dtype), *args[1:])
+                return args
+
+            for submod in module.modules():
+                if hasattr(submod, "veomni_moe") and hasattr(submod, "gate_up_proj"):
+                    submod.register_forward_pre_hook(_cast_moe_input_to_weight_dtype)
+
         log_gpu_memory_usage("After parallelize model", logger=logger)
 
         if not self.engine_config.forward_only:
@@ -758,9 +779,25 @@ class VeOmniEngine(FSDPEngine):
     # prime_delta_snapshots from BaseEngine; both consume this class's
     # get_per_tensor_param_shard and _hf_delta_entry overrides.
 
+    # Parameters vLLM keeps in FP32 even for BF16 checkpoints (e.g. GDN A_log, MoE router bias).
+    _ROLLOUT_FP32_SUFFIXES = (".A_log", ".e_score_correction_bias")
+
     def get_per_tensor_param(self, **kwargs):
         per_tensor_param, peft_config = self._export_per_tensor_param(skip_frozen_ple=True)
-        return self._quantize_for_rollout(per_tensor_param), peft_config
+        if self._rollout_weight_quantizer is not None:
+            return self._quantize_for_rollout(per_tensor_param), peft_config
+        export_dtype = getattr(self, "_rollout_export_dtype", None)
+        if export_dtype is None:
+            return per_tensor_param, peft_config
+
+        def _cast_for_rollout():
+            for name, tensor in per_tensor_param:
+                if tensor.dtype == torch.float32 and not name.endswith(self._ROLLOUT_FP32_SUFFIXES):
+                    yield name, tensor.to(export_dtype)
+                else:
+                    yield name, tensor
+
+        return _cast_for_rollout(), peft_config
 
     def _get_hf_export_per_tensor_param(self):
         """Full HF-format weights without the rollout weight quantizer: the checkpoint 'hf_model' export."""

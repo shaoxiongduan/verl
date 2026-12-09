@@ -147,7 +147,7 @@ def patch_vllm_moe_model_weight_loader(model):
 
     # TODO(@leisuzz): class Qwen3MoeLLMForCausalLM is not available if VLLM version < 0.11.0,
     # will update the 'if statement' with 'isinstance' when verl commonly use VLLM version >= 0.11.0
-    if type(inner_model).__name__ in ("Qwen3MoeLLMForCausalLM", "Qwen3_5MoeForCausalLM", "Qwen4ExpForCausalLM"):
+    if type(inner_model).__name__ in ("Qwen3MoeLLMForCausalLM", "Qwen3_5MoeForCausalLM", "Qwen4ExpForCausalLM", "Qwen4MoeForCausalLM", "Qwen4MoeLLMForCausalLM"):
         inner_model = inner_model.model  # multimodal wrappers: language_model -> decoder
 
     # Restrict mtp_block unwrapping to explicitly supported MTP model classes.

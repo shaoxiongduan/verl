@@ -28,6 +28,7 @@ and is designed to be fully replaceable by other agent frameworks such as:
 """
 
 import asyncio
+import inspect
 import logging
 import os
 import random
@@ -165,8 +166,8 @@ class AgentLoopOutput(BaseModel):
         if response_topk_ids is not None and response_topk_log_probs is not None:
             from verl.trainer.ppo.score_centering import pad_rollout_topk
 
-            if self.num_turns > 2:
-                raise ValueError("rollout.topk_log_probs supports the single-turn agent loop only.")
+            # Multi-turn agent loops (e.g., rstack) align one head per response token with
+            # uniform placeholder heads on mask=0 tool/context tokens.
             if len(response_topk_ids) != output["responses"].size(0):
                 raise ValueError(
                     f"sampler top-k heads cover {len(response_topk_ids)} tokens, "
@@ -1014,18 +1015,30 @@ class AgentLoopWorker:
                 continue
             collapsed_ids.append(token_id)
             prev_id = token_id
-        current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
-
-        multi_modal_inputs = build_multimodal_processor_inputs(
-            self.processor,
-            text=[current_text],
-            images=images,
-            videos=videos,
-            audio=audios,
-            mm_processor_kwargs=output.mm_processor_kwargs
+        mm_kwargs = (
+            output.mm_processor_kwargs
             if output.mm_processor_kwargs is not None
-            else self._get_mm_processor_kwargs(audios),
+            else self._get_mm_processor_kwargs(audios)
         )
+        if "input_ids" in inspect.signature(self.processor.__call__).parameters:
+            multi_modal_inputs = build_multimodal_processor_inputs(
+                self.processor,
+                input_ids=[collapsed_ids],
+                images=images,
+                videos=videos,
+                audio=audios,
+                mm_processor_kwargs=mm_kwargs,
+            )
+        else:
+            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+            multi_modal_inputs = build_multimodal_processor_inputs(
+                self.processor,
+                text=[current_text],
+                images=images,
+                videos=videos,
+                audio=audios,
+                mm_processor_kwargs=mm_kwargs,
+            )
         multi_modal_inputs.pop("input_ids", None)
         multi_modal_inputs.pop("attention_mask", None)
 

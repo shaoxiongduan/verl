@@ -40,6 +40,11 @@ from vllm.usage.usage_lib import UsageContext
 from vllm.utils.argparse_utils import FlexibleArgumentParser
 from vllm.v1.engine.async_llm import AsyncLLM
 from vllm.v1.engine.exceptions import EngineDeadError
+
+try:
+    from vllm.exceptions import RetryableRequestError as _PausedEngineRejection
+except ImportError:
+    _PausedEngineRejection = ()
 from vllm.v1.metrics.loggers import PrometheusStatLogger
 
 from verl.plugin.platform import get_platform
@@ -422,6 +427,8 @@ class vLLMHttpServer:
         if self.config.cudagraph_capture_sizes:
             compilation_config["cudagraph_capture_sizes"] = self.config.cudagraph_capture_sizes
 
+        if self.rollout_mode == RolloutMode.STANDALONE:
+            os.environ["NCCL_LAUNCH_ORDER_IMPLICIT"] = "0"
         compilation_config = json.dumps(compilation_config)
         args = {
             "dtype": self.config.dtype,
@@ -811,14 +818,24 @@ class vLLMHttpServer:
             "vllm_generate",
             state_lane_id=ray.get_runtime_context().get_actor_name(),
         ):
-            final_res = await self._generate_admitted(
-                prompt=prompt,
-                sampling_params=sampling_params,
-                request_id=request_id,
-                lora_request=lora_request,
-                priority=priority,
-                data_parallel_rank=self._dp_rank_for_session(session_id),
-            )
+            try:
+                final_res = await self._generate_admitted(
+                    prompt=prompt,
+                    sampling_params=sampling_params,
+                    request_id=request_id,
+                    lora_request=lora_request,
+                    priority=priority,
+                    data_parallel_rank=self._dp_rank_for_session(session_id),
+                )
+            except _PausedEngineRejection:
+                logger.warning("Request %s reached paused engine, returning as aborted", request_id)
+                return TokenOutput(
+                    token_ids=[],
+                    log_probs=None,
+                    routed_experts=None,
+                    stop_reason="aborted",
+                    extra_fields={"global_steps": self.global_steps},
+                )
             assert final_res is not None
 
         extra_fields = {"global_steps": self.global_steps}

@@ -315,7 +315,6 @@ class FSDPEngineConfig(EngineConfig):
     reshard_after_forward: bool = True
     fsdp_size: int = -1
     forward_prefetch: bool = False
-    model_dtype: str = "fp32"
     use_orig_params: bool = False
     mixed_precision: Optional[dict[str, Any]] = None
     ulysses_sequence_parallel_size: int = 1
@@ -756,7 +755,6 @@ class AutomodelEngineConfig(EngineConfig):
     activation_checkpointing: bool = False
     enable_fp8: bool = False
     enable_compile: bool = False
-    model_dtype: str = "fp32"
     attn_implementation: str = "flash_attention_2"
     # Backend settings
     backend_config: dict = field(default_factory=dict)

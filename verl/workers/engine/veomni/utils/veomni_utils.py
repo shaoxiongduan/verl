@@ -11,6 +11,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
+import gc
 import json
 import os
 
@@ -44,6 +45,10 @@ VL_TYPE2INDEX = {
         "IMAGE_INPUT_INDEX": 248056,
         "VIDEO_INPUT_INDEX": 248057,
     },
+    "qwen4_moe": {
+        "IMAGE_INPUT_INDEX": 248056,
+        "VIDEO_INPUT_INDEX": 248057,
+    },
 }
 
 
@@ -57,10 +62,20 @@ def load_safetensors_index(model_path: str) -> dict[str, int]:
     return index
 
 
+def _rewrap_dtensor_on_storage(tensor: torch.Tensor, new_local: torch.Tensor) -> torch.Tensor:
+    """Wrap new_local in a DTensor sharing tensor's spec without moving devices."""
+    from torch.distributed.tensor import DTensor
+
+    if isinstance(tensor, DTensor):
+        return DTensor(new_local.view_as(new_local), tensor._spec, requires_grad=tensor.requires_grad)
+    return new_local
+
+
 @torch.no_grad()
 def offload_veomni_model_to_cpu(model, empty_cache: bool = True):
     from torch.distributed.fsdp._fully_shard._fsdp_common import TrainingState
     from torch.distributed.fsdp._fully_shard._fsdp_state import _get_module_fsdp_state
+    from torch.distributed.tensor import DTensor
 
     for module in model.modules():
         state = _get_module_fsdp_state(module)
@@ -74,15 +89,80 @@ def offload_veomni_model_to_cpu(model, empty_cache: bool = True):
         fsdp_param_group._training_state = TrainingState.IDLE
 
     model.reshard()
-    model.cpu()
+
+    cache = getattr(model, "_veomni_pinned_offload_cache", None)
+    if cache is None:
+        cache = {}
+        model._veomni_pinned_offload_cache = cache
+    pin_state = getattr(model, "_veomni_pinned_offload_enabled", None)
+    if pin_state is None:
+        pin_state = [True]
+        model._veomni_pinned_offload_enabled = pin_state
+
+    # Map each live parameter / grad / buffer object id to a stable FQN key so
+    # non-parameter buffers (whose Python object id changes across _apply calls)
+    # reuse their pinned host buffer instead of leaking new allocations per step.
+    tensor_to_fqn: dict[int, str] = {}
+    for fqn, param in model.named_parameters(remove_duplicate=False):
+        tensor_to_fqn.setdefault(id(param), f"p:{fqn}")
+        if param.grad is not None:
+            tensor_to_fqn.setdefault(id(param.grad), f"g:{fqn}")
+    for fqn, buf in model.named_buffers(remove_duplicate=False):
+        tensor_to_fqn.setdefault(id(buf), f"b:{fqn}")
+
+    def _to_pinned_cpu(t: torch.Tensor) -> torch.Tensor:
+        local = t._local_tensor if isinstance(t, DTensor) else t
+        if local.device.type == "cpu" or local.is_meta:
+            return t
+        if not local.is_contiguous():
+            local_src = local.contiguous()
+        else:
+            local_src = local
+        key = tensor_to_fqn.get(id(t))
+        if key is None:
+            key = f"anon:{id(t)}"
+        host_buf = cache.get(key)
+        if host_buf is None or host_buf.shape != local_src.shape or host_buf.dtype != local_src.dtype:
+            try:
+                host_buf = torch.empty(
+                    local_src.shape,
+                    dtype=local_src.dtype,
+                    device="cpu",
+                    pin_memory=pin_state[0],
+                )
+            except (RuntimeError, NotImplementedError, TypeError):
+                pin_state[0] = False
+                host_buf = torch.empty(local_src.shape, dtype=local_src.dtype, device="cpu", pin_memory=False)
+            cache[key] = host_buf
+        host_buf.copy_(local_src, non_blocking=True)
+        return _rewrap_dtensor_on_storage(t, host_buf)
+
+    model._apply(_to_pinned_cpu)
+    get_torch_device().synchronize()
     if empty_cache:
         get_torch_device().empty_cache()
+        gc.collect()
+        if hasattr(torch._C, "_host_emptyCache"):
+            torch._C._host_emptyCache()
 
 
 @torch.no_grad()
 def load_veomni_model_to_gpu(model):
-    device = get_device_id()
-    model.to(device)
+    from torch.distributed.tensor import DTensor
+
+    device = torch.device(get_device_id())
+
+    def _to_gpu_async(t: torch.Tensor) -> torch.Tensor:
+        local = t._local_tensor if isinstance(t, DTensor) else t
+        if local.device == device or local.is_meta:
+            return t
+        local_src = local if local.is_contiguous() else local.contiguous()
+        gpu_buf = torch.empty(local_src.shape, dtype=local_src.dtype, device=device)
+        gpu_buf.copy_(local_src, non_blocking=True)
+        return _rewrap_dtensor_on_storage(t, gpu_buf)
+
+    model._apply(_to_gpu_async)
+    get_torch_device().synchronize()
 
 
 @torch.no_grad()
@@ -95,7 +175,7 @@ def offload_veomni_optimizer(optimizer):
         optimizers.append(optimizer)
 
     for opt in optimizers:
-        if not opt.state:
+        if opt.__class__.__name__ == "SwapAdamW" or not opt.state:
             continue
         for param_group in opt.param_groups:
             for param in param_group["params"]:
@@ -115,7 +195,7 @@ def load_veomni_optimizer(optimizer, device_id):
         optimizers.append(optimizer)
 
     for opt in optimizers:
-        if not opt.state:
+        if opt.__class__.__name__ == "SwapAdamW" or not opt.state:
             continue
         for param_group in opt.param_groups:
             for param in param_group["params"]:

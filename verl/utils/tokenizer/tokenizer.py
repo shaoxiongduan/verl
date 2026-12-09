@@ -102,7 +102,8 @@ def _split_videos_and_metadata(videos):
 def build_multimodal_processor_inputs(
     processor,
     *,
-    text,
+    text=None,
+    input_ids=None,
     images=None,
     videos=None,
     audio=None,
@@ -127,7 +128,11 @@ def build_multimodal_processor_inputs(
         processor_kwargs.setdefault("video_metadata", video_metadata)
         processor_kwargs.setdefault("do_sample_frames", False)
 
-    processor_inputs = {"text": text, "images": images, "videos": videos, **processor_kwargs}
+    processor_inputs = {"images": images, "videos": videos, **processor_kwargs}
+    if input_ids is not None:
+        processor_inputs["input_ids"] = input_ids
+    else:
+        processor_inputs["text"] = text
     if audio is not None:
         processor_inputs["audio"] = audio
 
@@ -218,6 +223,12 @@ def hf_processor(name_or_path, **kwargs):
                 from transformers.models.qwen3_vl import Qwen3VLModel
 
                 model_class = Qwen3VLModel
+            case "Qwen4VLProcessor":
+                try:
+                    from transformers.models.qwen4_moe import Qwen4MoeModel as _Qwen4Model
+                except ImportError:
+                    from veomni.models.transformers.qwen4_exp.modeling_qwen4_exp import Qwen4ExpModel as _Qwen4Model
+                model_class = _Qwen4Model
             case "Glm4vProcessor":
                 from transformers.models.glm4v import Glm4vModel
 
