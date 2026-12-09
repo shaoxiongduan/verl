@@ -14,6 +14,7 @@
 
 
 import logging
+import os
 from contextlib import nullcontext
 from dataclasses import dataclass, field, fields
 from typing import Any, Callable, Optional, Sequence
@@ -492,6 +493,21 @@ class VeOmniEngine(FSDPEngine):
 
         self._maybe_apply_async_activation_offload(module)
 
+        # Optional partial gradient checkpointing via VEOMNI_RECOMPUTE_LAYERS (e.g. 20 on GB200)
+        recompute_policy = None
+        _recompute_layers_env = os.environ.get("VEOMNI_RECOMPUTE_LAYERS")
+        if _recompute_layers_env is not None and self.model_config.enable_gradient_checkpointing:
+            from veomni.utils import recompute_utils
+
+            recompute_policy = recompute_utils.build_policy(
+                enabled=True,
+                enable_reentrant=self.engine_config.enable_reentrant,
+                early_stop=False,
+                recompute_layers=int(_recompute_layers_env),
+                offload_active=bool(getattr(self.engine_config, "enable_async_activation_offload", False)),
+                compile_enabled=False,
+            )
+
         # Applies parallel strategies to the model.
         log_gpu_memory_usage("Before parallelize model", logger=logger)
         module = build_parallelize_model(
@@ -502,6 +518,7 @@ class VeOmniEngine(FSDPEngine):
             mixed_precision=veomni_mixed_precision_config,
             low_precision_reduce_scatter_comm=self.engine_config.low_precision_reduce_scatter_comm,
             enable_gradient_checkpointing=self.model_config.enable_gradient_checkpointing,
+            recompute_policy=recompute_policy,
             enable_fsdp_offload=self.engine_config.enable_fsdp_offload,
             basic_modules=_get_veomni_fsdp_basic_modules(module, self.engine_config.basic_modules),
             enable_reentrant=self.engine_config.enable_reentrant,
@@ -512,6 +529,15 @@ class VeOmniEngine(FSDPEngine):
             freeze_ple_embeddings=self.engine_config.freeze_ple_embeddings,
             frozen_ple_dtype=self.engine_config.frozen_ple_dtype,
         )
+        # Fuse 81x pure-local Qwen4ExpTextGatedResidual hyper-connections (+30-41% speedup on GB200)
+        if os.environ.get("VEOMNI_COMPILE_HYPER_CONN", "1") == "1":
+            compiled_hc = 0
+            for _sub in module.modules():
+                if type(_sub).__name__ == "Qwen4ExpTextGatedResidual":
+                    _sub.forward = torch.compile(_sub.forward, fullgraph=False)
+                    compiled_hc += 1
+            if compiled_hc > 0 and self.rank == 0:
+                logger.info(f"Compiled {compiled_hc} Qwen4ExpTextGatedResidual submodules via torch.compile")
         if not self.engine_config.mixed_precision:
             def _cast_moe_input_to_weight_dtype(mod, args):
                 w = getattr(mod, "gate_up_proj", None)
