@@ -379,7 +379,7 @@ class VeOmniEngine(FSDPEngine):
             device="cpu",
             model=self._is_offload_param,
             optimizer=self._is_offload_optimizer,
-            grad=self._is_offload_optimizer,
+            grad=self._is_offload_param,
         )
 
         log_gpu_memory_usage("After offload model/optimizer/grad during init", logger=logger)
@@ -418,6 +418,9 @@ class VeOmniEngine(FSDPEngine):
 
     def _build_lr_scheduler(self, optimizer):
         optim_config = self.optimizer_config
+        lr_warmup_ratio = optim_config.lr_warmup_steps_ratio
+        if (not lr_warmup_ratio) and getattr(optim_config, "lr_warmup_steps", 0) > 0:
+            lr_warmup_ratio = float(optim_config.lr_warmup_steps) / max(1, int(optim_config.total_training_steps))
         lr_scheduler = build_lr_scheduler(
             optimizer,
             train_steps=optim_config.total_training_steps,
@@ -425,7 +428,7 @@ class VeOmniEngine(FSDPEngine):
             lr_min=optim_config.lr_min,
             lr_decay_style=optim_config.lr_scheduler_type,
             lr_decay_ratio=optim_config.lr_decay_ratio,
-            lr_warmup_ratio=optim_config.lr_warmup_steps_ratio,
+            lr_warmup_ratio=lr_warmup_ratio,
             lr_start=optim_config.lr_start,
         )
 
@@ -534,10 +537,10 @@ class VeOmniEngine(FSDPEngine):
             compiled_hc = 0
             for _sub in module.modules():
                 if type(_sub).__name__ == "Qwen4ExpTextGatedResidual":
-                    _sub.forward = torch.compile(_sub.forward, fullgraph=False)
+                    _sub.forward = torch.compile(_sub.forward, fullgraph=False, dynamic=True)
                     compiled_hc += 1
             if compiled_hc > 0 and self.rank == 0:
-                logger.info(f"Compiled {compiled_hc} Qwen4ExpTextGatedResidual submodules via torch.compile")
+                logger.info(f"Compiled {compiled_hc} Qwen4ExpTextGatedResidual submodules via torch.compile(dynamic=True)")
         if not self.engine_config.mixed_precision:
             def _cast_moe_input_to_weight_dtype(mod, args):
                 w = getattr(mod, "gate_up_proj", None)

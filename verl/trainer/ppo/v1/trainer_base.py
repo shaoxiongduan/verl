@@ -537,6 +537,32 @@ class PPOTrainer(ABC):
             )
 
             dapo_filtered_reward_counts = metrics.pop(DAPO_FILTERED_REWARD_COUNTS_KEY, None)
+            if "critic/rewards/mean" in metrics:
+                kept_groups = int(self.config.data.train_batch_size)
+                ev_groups = 0
+                ev_rew_sum = 0.0
+                ev_zero = 0
+                ev_one = 0
+                for _rv, _cnt in (dapo_filtered_reward_counts or {}).items():
+                    try:
+                        _rf = float(_rv)
+                        _ci = int(_cnt)
+                    except (TypeError, ValueError):
+                        continue
+                    ev_groups += _ci
+                    ev_rew_sum += _rf * _ci
+                    if abs(_rf) < 1e-6:
+                        ev_zero += _ci
+                    elif abs(_rf - 1.0) < 1e-6:
+                        ev_one += _ci
+                tot_groups = kept_groups + ev_groups
+                if tot_groups > 0:
+                    metrics["critic/rewards/raw_mean"] = (
+                        kept_groups * float(metrics["critic/rewards/mean"]) + ev_rew_sum
+                    ) / tot_groups
+                    metrics["training/filter_groups/evicted_all_zero_groups"] = ev_zero
+                    metrics["training/filter_groups/evicted_all_one_groups"] = ev_one
+                    metrics["training/filter_groups/keep_ratio"] = kept_groups / tot_groups
             self.logger.log(data=metrics, step=self.global_steps)
             if dapo_filtered_reward_counts:
                 self.dapo_filtered_reward_logger.log(
