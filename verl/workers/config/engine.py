@@ -481,6 +481,7 @@ class VeOmniEngineConfig(EngineConfig):
     ple_parallel_size: int = 1
     freeze_ple_embeddings: bool = False
     frozen_ple_dtype: Optional[str] = None
+    freeze_vision_encoder: bool = False
     seed: int = 42
     full_determinism: bool = False
     mixed_precision: bool = False

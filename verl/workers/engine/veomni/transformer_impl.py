@@ -512,6 +512,21 @@ class VeOmniEngine(FSDPEngine):
             )
 
         # Applies parallel strategies to the model.
+        if self.engine_config.freeze_vision_encoder:
+            frozen_tensors = 0
+            frozen_params = 0
+            for _name, _param in module.named_parameters():
+                if _name.startswith(("model.visual.", "visual.", "vision_tower.", "model.vision_tower.", "vision_model.", "model.vision_model.")):
+                    _param.requires_grad_(False)
+                    _param.grad = None
+                    frozen_tensors += 1
+                    frozen_params += _param.numel()
+            if frozen_tensors == 0:
+                raise ValueError("freeze_vision_encoder=True requested but no vision encoder parameters were found")
+            if self.rank == 0:
+                logger.info(
+                    f"Frozen vision encoder: {frozen_tensors} tensors ({frozen_params / 1e6:.2f}M params) with requires_grad=False"
+                )
         log_gpu_memory_usage("Before parallelize model", logger=logger)
         module = build_parallelize_model(
             module,

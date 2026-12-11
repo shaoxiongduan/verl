@@ -20,6 +20,8 @@ freeze_ple_embeddings: false
 
 frozen_ple_dtype: null
 
+freeze_vision_encoder: false
+
 mixed_precision: true
 
 # Opt in to node-local BF16 gradient transport with FP32 accumulation and output.
