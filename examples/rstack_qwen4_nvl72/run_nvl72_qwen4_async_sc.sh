@@ -1,0 +1,433 @@
+#!/usr/bin/env bash
+# ==============================================================================
+# NVL72 (GB200 ARM64) Disaggregated separate_async + Score Centering RL Script
+# for Qwen4-35B-A3B + rstack v5.2 Shell (LIBERO-90)
+#
+# Supports:
+#   - 1-node (4xGB200) 2T + 2R validation:
+#       TRAINER_NNODES=1 TRAINER_NGPUS=2 ROLLOUT_NNODES=1 ROLLOUT_NGPUS=2
+#       EP=2 SP=2 PLE_SIZE=2 TP=1 (2x TP=1 standalone vLLM)
+#   - 2-node (8xGB200) 4T + 4R production / sync head-to-head:
+#       TRAINER_NNODES=1 TRAINER_NGPUS=4 ROLLOUT_NNODES=1 ROLLOUT_NGPUS=4
+#       EP=4 SP=2 PLE_SIZE=4 TP=1 (4x TP=1 standalone vLLM)
+#   - 4-node (16xGB200) 8T + 8R:
+#       TRAINER_NNODES=2 TRAINER_NGPUS=4 ROLLOUT_NNODES=2 ROLLOUT_NGPUS=4
+#       EP=8 SP=2 PLE_SIZE=8 TP=1 (8x TP=1 standalone vLLM)
+#
+# Engine: verl (nvl72-bringup + separate_async + score_centering) +
+#         VeOmni (FA4, flash_qla, VEOMNI_COMPILE_HYPER_CONN=1, Full GC, SwapAdamW) +
+#         standalone vLLM 0.35 (nvfp4 KV, fp8 QSA, MTP K=2, topk_log_probs=32)
+# Algorithm: GRPO + DAPO filter_groups + bypass_mode + reinforce + score_centering
+# ==============================================================================
+set -euo pipefail
+
+BASE="/home/hal-shared/yuxuan-afd/shared/code/hal-shao"
+RUNS="/home/hal-shared/yuxuan-afd/shared/runs/hal-shao"
+VENV="$BASE/envs/qwen4-rl"
+PY="$VENV/bin/python"
+VERL_SRC="$BASE/verl"
+VEOMNI_SRC="$BASE/VeOmni"
+R="$BASE/rstack"
+MODEL="${MODEL:-/home/hal-shared/yuxuan-afd/shared/models/hf/hub/models--Qwen--Qwen4-35B-A3B/snapshots/c93e56b88723044caa5fb44d752795e41f7a0cc8}"
+
+TAG="${TAG:-async_sc_qwen4_nvl72}"
+OUT="${OUT:-$RUNS/$TAG}"
+DATA_DIR="${DATA_DIR:-$RUNS/datasets/libero90_v3_balanced_24}"
+RSTACK_RUNS="${RSTACK_RUNS:-/var/tmp/hal-shao-rstack-runs/$TAG}"
+HF_MODULES_CACHE="${HF_MODULES_CACHE:-/var/tmp/hal-shao-hf-modules}"
+
+# Disaggregated topology: Trainer pool (trainer_label) vs Rollout pool (rollout_label)
+TRAINER_NNODES="${TRAINER_NNODES:-1}"
+TRAINER_NGPUS="${TRAINER_NGPUS:-2}"
+ROLLOUT_NNODES="${ROLLOUT_NNODES:-1}"
+ROLLOUT_NGPUS="${ROLLOUT_NGPUS:-2}"
+TRAINER_NODE_LABEL="${TRAINER_NODE_LABEL:-trainer}"
+ROLLOUT_NODE_LABEL="${ROLLOUT_NODE_LABEL:-rollout}"
+
+TP="${TP:-1}"
+EP="${EP:-2}"
+SP="${SP:-2}"
+PLE_SIZE="${PLE_SIZE:-2}"
+FREEZE_PLE="${FREEZE_PLE:-True}"
+FROZEN_PLE_DTYPE="${FROZEN_PLE_DTYPE:-bfloat16}"
+FREEZE_VISION="${FREEZE_VISION:-False}"
+
+# Async & off-policy control (PEAR defaults)
+PARAM_SYNC_STEP="${PARAM_SYNC_STEP:-1}"
+MAX_OFF_POLICY_THRESHOLD="${MAX_OFF_POLICY_THRESHOLD:-5}"
+MAX_OFF_POLICY_STRATEGY="${MAX_OFF_POLICY_STRATEGY:-drop}"
+WATERMARK_BATCHES="${WATERMARK_BATCHES:-2}"
+MAX_OUTSTANDING_BATCHES="${MAX_OUTSTANDING_BATCHES:-4}"
+TOPK_LOG_PROBS="${TOPK_LOG_PROBS:-32}"
+FILTER_GROUPS="${FILTER_GROUPS:-True}"
+FILTER_GROUPS_METRIC="${FILTER_GROUPS_METRIC:-reward}"
+
+# Offload & precision knobs
+# - Dedicated trainer GPUs: param_offload=False, optimizer_offload=True (SwapAdamW),
+#   enable_async_activation_offload=False (NEVER True on NVL72!), Full GC (no VEOMNI_RECOMPUTE_LAYERS!).
+FSDP_OFFLOAD="${FSDP_OFFLOAD:-False}"
+PARAM_OFFLOAD="${PARAM_OFFLOAD:-False}"
+OPTIM_OFFLOAD="${OPTIM_OFFLOAD:-False}"
+OPTIM_STATE_OFFLOAD="${OPTIM_STATE_OFFLOAD:-cpu}"
+SWAP_MEM_FRAC="${SWAP_MEM_FRAC:-0.35}"
+ASYNC_ACT_OFFLOAD="${ASYNC_ACT_OFFLOAD:-False}"
+ENABLE_FULL_SHARD="${ENABLE_FULL_SHARD:-True}"
+MIXED_PRECISION="${MIXED_PRECISION:-True}"
+# Default LOW_PREC_RS=True on 2T (saves ~35.5 GiB grad VRAM on 2 GPUs), False on >=4T (matches sync).
+TRAINER_TOTAL_GPUS=$((TRAINER_NNODES * TRAINER_NGPUS))
+if [ -z "${LOW_PREC_RS:-}" ]; then
+  if [ "$TRAINER_TOTAL_GPUS" -le 2 ]; then
+    LOW_PREC_RS="True"
+  else
+    LOW_PREC_RS="False"
+  fi
+fi
+PAD_TO_LEN="${PAD_TO_LEN:-False}"
+MOE_IMPL="${MOE_IMPL:-fused_triton}"
+GDN_IMPL="${GDN_IMPL:-flash_qla}"
+ATTN_IMPL="${ATTN_IMPL:-flash_attention_4}"
+KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-nvfp4}"
+KV_ROUND="${KV_ROUND:-triton}"
+MTP_K="${MTP_K:-2}"
+BUCKET_MB="${BUCKET_MB:-1024}"
+TQ_STORAGE_UNITS="${TQ_STORAGE_UNITS:-8}"
+
+# RL hyperparameters (PEAR-aligned separate_async + score_centering)
+LR="${LR:-1e-6}"
+LR_SCHEDULER="${LR_SCHEDULER:-constant}"
+LR_MIN="${LR_MIN:-0.0}"
+LR_WARMUP="${LR_WARMUP:-0}"
+WEIGHT_DECAY="${WEIGHT_DECAY:-0.01}"
+NORM_ADV_STD="${NORM_ADV_STD:-True}"
+LOSS_AGG_MODE="${LOSS_AGG_MODE:-token-mean}"
+LOSS_SCALE_FACTOR="${LOSS_SCALE_FACTOR:-}"
+LOSS_TYPE="${LOSS_TYPE:-reinforce}"
+CLIP_RATIO_LOW="${CLIP_RATIO_LOW:-0.2}"
+CLIP_RATIO_HIGH="${CLIP_RATIO_HIGH:-0.2}"
+USE_KL_LOSS="${USE_KL_LOSS:-False}"
+KL_LOSS_COEF="${KL_LOSS_COEF:-0.003}"
+KL_LOSS_TYPE="${KL_LOSS_TYPE:-low_var_kl}"
+ROLLOUT_IS="${ROLLOUT_IS:-null}"
+ROLLOUT_IS_THRESHOLD="${ROLLOUT_IS_THRESHOLD:-2.0}"
+DATA_SHUFFLE="${DATA_SHUFFLE:-False}"
+VAL_N="${VAL_N:-1}"
+VAL_TOP_P="${VAL_TOP_P:-1.0}"
+RSTACK_RECORD_MODE="${RSTACK_RECORD_MODE:-full}"
+
+# Batching & sequence lengths
+BATCH="${BATCH:-4}"
+MINI_BATCH="${MINI_BATCH:-$((BATCH / PARAM_SYNC_STEP))}"
+N="${N:-8}"
+STEPS="${STEPS:-10}"
+SAVE_FREQ="${SAVE_FREQ:-10}"
+MAX_CKPTS="${MAX_CKPTS:-2}"
+TEST_FREQ="${TEST_FREQ:--1}"
+VAL_BEFORE="${VAL_BEFORE:-False}"
+PROMPT_LEN="${PROMPT_LEN:-4096}"
+RESP_LEN="${RESP_LEN:-131072}"
+MAX_MODEL_LEN=$((PROMPT_LEN + RESP_LEN))
+TOK_PER_GPU="${TOK_PER_GPU:-$(((MAX_MODEL_LEN + SP - 1) / SP))}"
+UTIL="${UTIL:-0.80}"
+MAX_BATCHED_TOKS="${MAX_BATCHED_TOKS:-16384}"
+MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
+WORKERS="${WORKERS:-4}"
+
+export RAY_ADDRESS="${RAY_ADDRESS:?RAY_ADDRESS must be set}"
+export CC=/usr/bin/gcc
+export CXX=/usr/bin/g++
+export CUDA_HOME=/home/hal-shared/AFD/cuda-13.0
+export CUDA_PATH=/home/hal-shared/AFD/cuda-13.0
+export CUDACXX=/home/hal-shared/AFD/cuda-13.0/bin/nvcc
+export PATH="$VENV/bin:/home/hal-shared/AFD/cuda-13.0/bin:/usr/bin:/bin"
+export LIBRARY_PATH="/var/tmp/hal-shao-driver-lib:/home/hal-shared/AFD/cuda-13.0/lib64"
+export TRITON_CACHE_DIR="/var/tmp/hal-shao-triton"
+export FLASHINFER_WORKSPACE_BASE="/var/tmp/hal-shao-flashinfer"
+export VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR="${VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR:-$BASE/cache/vllm_fi_autotune}"
+export VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS="${VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS:-flashinfer::trtllm_bf16_moe}"
+mkdir -p "$VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"
+export HF_HOME="/home/hal-shared/yuxuan-afd/shared/models/hf"
+export HF_HUB_OFFLINE=1
+export HF_MODULES_CACHE="$HF_MODULES_CACHE"
+export PYTHONPATH="$VERL_SRC:$VEOMNI_SRC:$R:$HF_MODULES_CACHE"
+export RSTACK_RUNS="$RSTACK_RUNS"
+export RSTACK_RECORD_MODE="$RSTACK_RECORD_MODE"
+RSTACK_FLEET_MAX_USES="${RSTACK_FLEET_MAX_USES:-0}"
+export RSTACK_FLEET_MAX_USES="$RSTACK_FLEET_MAX_USES"
+export VERL_FILE_LOGGER_PATH="$OUT/metrics.jsonl"
+export TENSORBOARD_DIR="$OUT/tensorboard"
+export TOKENIZERS_PARALLELISM=false
+if [ -z "${WANDB_API_KEY:-}" ] && [ -f "$RUNS/.wandb_key" ]; then
+  export WANDB_API_KEY="$(cat "$RUNS/.wandb_key")"
+fi
+if [ -n "${WANDB_API_KEY:-}" ]; then
+  export WANDB_MODE="${WANDB_MODE:-online}"
+  LOGGER="${LOGGER:-[\"console\",\"file\",\"tensorboard\",\"wandb\"]}"
+else
+  export WANDB_MODE="${WANDB_MODE:-disabled}"
+  LOGGER="${LOGGER:-[\"console\",\"file\",\"tensorboard\"]}"
+fi
+export OMP_NUM_THREADS=4
+export OPENBLAS_NUM_THREADS=1
+export MKL_NUM_THREADS=1
+export HYDRA_FULL_ERROR=1
+export NCCL_MNNVL_ENABLE="${NCCL_MNNVL_ENABLE:-1}"
+export NCCL_CUMEM_ENABLE=1
+export NCCL_LAUNCH_ORDER_IMPLICIT=1
+export VLLM_ALLREDUCE_USE_FLASHINFER=0
+export PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True
+export VEOMNI_COMPILE_HYPER_CONN="${VEOMNI_COMPILE_HYPER_CONN:-1}"
+export RAY_AUTH_MODE=disabled
+export PYTHONUNBUFFERED=1
+
+# Never leak partial GC recompute layers into async training (Full GC only!)
+unset VEOMNI_RECOMPUTE_LAYERS || true
+
+mkdir -p "$OUT/ckpt" "$OUT/tensorboard" "$RSTACK_RUNS" "$HF_MODULES_CACHE" "$TRITON_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"
+cd "$R"
+
+OPTIM_ARGS=()
+if [ "$OPTIM_STATE_OFFLOAD" = "cpu" ]; then
+  OPTIM_ARGS=(
+    "+actor_rollout_ref.actor.optim.override_optimizer_config.state_offload=cpu"
+    "+actor_rollout_ref.actor.optim.override_optimizer_config.state_offload_device_memory_fraction=$SWAP_MEM_FRAC"
+  )
+fi
+
+KV_ROLLOUT_ARGS=()
+if [ "$KV_CACHE_DTYPE" = "nvfp4" ]; then
+  KV_ROLLOUT_ARGS=(
+    "+actor_rollout_ref.rollout.engine_kwargs.vllm.kv_cache_dtype=nvfp4"
+    "+actor_rollout_ref.rollout.engine_kwargs.vllm.attention_config.indexer_kv_dtype=fp8"
+  )
+fi
+
+MTP_ROLLOUT_ARGS=()
+if [ "${MTP_K:-0}" -gt 0 ]; then
+  MTP_ROLLOUT_ARGS=(
+    "+actor_rollout_ref.rollout.engine_kwargs.vllm.sleep_preserve_parameter_names=[*ngram_embedding*,draft.*]"
+    "+actor_rollout_ref.rollout.engine_kwargs.vllm.speculative_config.method=mtp"
+    "+actor_rollout_ref.rollout.engine_kwargs.vllm.speculative_config.num_speculative_tokens=$MTP_K"
+  )
+else
+  MTP_ROLLOUT_ARGS=(
+    "+actor_rollout_ref.rollout.engine_kwargs.vllm.sleep_preserve_parameter_names=[*ngram_embedding*]"
+  )
+fi
+
+LOSS_SCALE_ARGS=()
+if [ -n "${LOSS_SCALE_FACTOR:-}" ]; then
+  LOSS_SCALE_ARGS=(
+    "actor_rollout_ref.actor.loss_scale_factor=$LOSS_SCALE_FACTOR"
+  )
+fi
+
+REF_KL_ARGS=()
+if [ "$USE_KL_LOSS" = "True" ] || [ "$USE_KL_LOSS" = "true" ]; then
+  REF_KL_ARGS=(
+    "actor_rollout_ref.actor.use_kl_loss=True"
+    "actor_rollout_ref.actor.kl_loss_coef=$KL_LOSS_COEF"
+    "actor_rollout_ref.actor.kl_loss_type=$KL_LOSS_TYPE"
+    "actor_rollout_ref.ref.log_prob_use_dynamic_bsz=True"
+    "actor_rollout_ref.ref.log_prob_max_token_len_per_gpu=$TOK_PER_GPU"
+    "actor_rollout_ref.ref.veomni.param_offload=True"
+    "actor_rollout_ref.ref.veomni.enable_full_shard=$ENABLE_FULL_SHARD"
+    "actor_rollout_ref.ref.veomni.ep_sharded_stream_load=True"
+    "actor_rollout_ref.ref.veomni.ulysses_parallel_size=$SP"
+    "actor_rollout_ref.ref.veomni.expert_parallel_size=$EP"
+    "actor_rollout_ref.ref.veomni.ple_parallel_size=$PLE_SIZE"
+    "actor_rollout_ref.ref.veomni.freeze_ple_embeddings=$FREEZE_PLE"
+    "actor_rollout_ref.ref.veomni.frozen_ple_dtype=$FROZEN_PLE_DTYPE"
+    "actor_rollout_ref.ref.veomni.attn_implementation=$ATTN_IMPL"
+    "actor_rollout_ref.ref.veomni.moe_implementation=$MOE_IMPL"
+    "actor_rollout_ref.ref.veomni.mixed_precision=$MIXED_PRECISION"
+    "actor_rollout_ref.ref.veomni.cross_entropy_loss_implementation=liger_kernel"
+    "actor_rollout_ref.ref.veomni.rms_norm_implementation=liger_kernel"
+    "actor_rollout_ref.ref.veomni.rms_norm_gated_implementation=fla"
+    "actor_rollout_ref.ref.veomni.causal_conv1d_implementation=fla"
+    "actor_rollout_ref.ref.veomni.chunk_gated_delta_rule_implementation=$GDN_IMPL"
+    "actor_rollout_ref.ref.veomni.rotary_pos_emb_implementation=liger_kernel"
+    "actor_rollout_ref.ref.veomni.rotary_pos_emb_vision_implementation=liger_kernel"
+    "actor_rollout_ref.ref.veomni.qsa_attention_implementation=tilelang"
+    "actor_rollout_ref.ref.veomni.qsa_indexer_implementation=eager"
+    "actor_rollout_ref.ref.veomni.kv_round_implementation=$KV_ROUND"
+    "actor_rollout_ref.ref.veomni.gated_mlp_implementation=liger_kernel"
+    "actor_rollout_ref.ref.veomni.load_balancing_loss_implementation=triton"
+    "actor_rollout_ref.ref.veomni.batch_invariant=False"
+  )
+else
+  REF_KL_ARGS=(
+    "actor_rollout_ref.actor.use_kl_loss=False"
+  )
+fi
+
+exec "$PY" -m verl.trainer.main_ppo \
+  model_engine=veomni \
+  algorithm.adv_estimator=grpo \
+  algorithm.norm_adv_by_std_in_grpo="$NORM_ADV_STD" \
+  algorithm.use_kl_in_reward=False \
+  algorithm.filter_groups.enable="$FILTER_GROUPS" \
+  algorithm.filter_groups.metric="$FILTER_GROUPS_METRIC" \
+  algorithm.filter_groups.max_num_gen_batches=0 \
+  algorithm.rollout_correction.bypass_mode=True \
+  algorithm.rollout_correction.loss_type="$LOSS_TYPE" \
+  algorithm.rollout_correction.rollout_is="$ROLLOUT_IS" \
+  algorithm.rollout_correction.rollout_is_threshold="$ROLLOUT_IS_THRESHOLD" \
+  algorithm.rollout_correction.score_centering=True \
+  data.train_files="$DATA_DIR/train.parquet" \
+  data.val_files="$DATA_DIR/val.parquet" \
+  data.shuffle="$DATA_SHUFFLE" \
+  data.train_batch_size="$BATCH" \
+  data.max_prompt_length="$PROMPT_LEN" \
+  data.max_response_length="$RESP_LEN" \
+  data.return_raw_chat=True \
+  data.filter_overlong_prompts=False \
+  +data.apply_chat_template_kwargs.preserve_thinking=True \
+  actor_rollout_ref.hybrid_engine=False \
+  actor_rollout_ref.model.path="$MODEL" \
+  actor_rollout_ref.model.trust_remote_code=True \
+  actor_rollout_ref.model.use_remove_padding=True \
+  actor_rollout_ref.model.enable_gradient_checkpointing=True \
+  actor_rollout_ref.model.use_fused_kernels=True \
+  actor_rollout_ref.model.fused_kernel_options.impl_backend=triton \
+  actor_rollout_ref.actor.veomni.enable_fsdp_offload="$FSDP_OFFLOAD" \
+  actor_rollout_ref.actor.veomni.param_offload="$PARAM_OFFLOAD" \
+  actor_rollout_ref.actor.veomni.optimizer_offload="$OPTIM_OFFLOAD" \
+  actor_rollout_ref.actor.veomni.enable_async_activation_offload="$ASYNC_ACT_OFFLOAD" \
+  actor_rollout_ref.actor.veomni.enable_full_shard="$ENABLE_FULL_SHARD" \
+  actor_rollout_ref.actor.veomni.ep_sharded_stream_load=True \
+  actor_rollout_ref.actor.veomni.ulysses_parallel_size="$SP" \
+  actor_rollout_ref.actor.veomni.expert_parallel_size="$EP" \
+  actor_rollout_ref.actor.veomni.ple_parallel_size="$PLE_SIZE" \
+  actor_rollout_ref.actor.veomni.freeze_ple_embeddings="$FREEZE_PLE" \
+  actor_rollout_ref.actor.veomni.frozen_ple_dtype="$FROZEN_PLE_DTYPE" \
+  actor_rollout_ref.actor.veomni.freeze_vision_encoder="$FREEZE_VISION" \
+  actor_rollout_ref.actor.veomni.attn_implementation="$ATTN_IMPL" \
+  actor_rollout_ref.actor.veomni.moe_implementation="$MOE_IMPL" \
+  actor_rollout_ref.actor.veomni.mixed_precision="$MIXED_PRECISION" \
+  actor_rollout_ref.actor.veomni.low_precision_reduce_scatter_comm="$LOW_PREC_RS" \
+  actor_rollout_ref.actor.pad_to_length="$PAD_TO_LEN" \
+  actor_rollout_ref.actor.veomni.cross_entropy_loss_implementation=liger_kernel \
+  actor_rollout_ref.actor.veomni.rms_norm_implementation=liger_kernel \
+  actor_rollout_ref.actor.veomni.rms_norm_gated_implementation=fla \
+  actor_rollout_ref.actor.veomni.causal_conv1d_implementation=fla \
+  actor_rollout_ref.actor.veomni.chunk_gated_delta_rule_implementation="$GDN_IMPL" \
+  actor_rollout_ref.actor.veomni.rotary_pos_emb_implementation=liger_kernel \
+  actor_rollout_ref.actor.veomni.rotary_pos_emb_vision_implementation=liger_kernel \
+  actor_rollout_ref.actor.veomni.qsa_attention_implementation=tilelang \
+  actor_rollout_ref.actor.veomni.qsa_indexer_implementation=eager \
+  actor_rollout_ref.actor.veomni.kv_round_implementation="$KV_ROUND" \
+  actor_rollout_ref.actor.veomni.gated_mlp_implementation=liger_kernel \
+  actor_rollout_ref.actor.veomni.load_balancing_loss_implementation=triton \
+  actor_rollout_ref.actor.veomni.batch_invariant=False \
+  actor_rollout_ref.actor.optim.lr="$LR" \
+  actor_rollout_ref.actor.optim.lr_scheduler_type="$LR_SCHEDULER" \
+  actor_rollout_ref.actor.optim.lr_min="$LR_MIN" \
+  actor_rollout_ref.actor.optim.lr_warmup_steps="$LR_WARMUP" \
+  actor_rollout_ref.actor.optim.weight_decay="$WEIGHT_DECAY" \
+  actor_rollout_ref.actor.optim.clip_grad=1.0 \
+  "${OPTIM_ARGS[@]}" \
+  actor_rollout_ref.actor.policy_loss.loss_mode=bypass_mode \
+  actor_rollout_ref.actor.clip_ratio_low="$CLIP_RATIO_LOW" \
+  actor_rollout_ref.actor.clip_ratio_high="$CLIP_RATIO_HIGH" \
+  +actor_rollout_ref.actor.policy_loss.rollout_correction.bypass_mode=True \
+  +actor_rollout_ref.actor.policy_loss.rollout_correction.loss_type="$LOSS_TYPE" \
+  +actor_rollout_ref.actor.policy_loss.rollout_correction.rollout_is="$ROLLOUT_IS" \
+  +actor_rollout_ref.actor.policy_loss.rollout_correction.rollout_is_threshold="$ROLLOUT_IS_THRESHOLD" \
+  +actor_rollout_ref.actor.policy_loss.rollout_correction.score_centering=True \
+  actor_rollout_ref.actor.entropy_coeff=0 \
+  actor_rollout_ref.actor.loss_agg_mode="$LOSS_AGG_MODE" \
+  "${LOSS_SCALE_ARGS[@]}" \
+  actor_rollout_ref.actor.ppo_mini_batch_size="$MINI_BATCH" \
+  actor_rollout_ref.actor.use_dynamic_bsz=True \
+  actor_rollout_ref.actor.ppo_max_token_len_per_gpu="$TOK_PER_GPU" \
+  'actor_rollout_ref.actor.checkpoint.save_contents=[model,extra]' \
+  "${REF_KL_ARGS[@]}" \
+  actor_rollout_ref.rollout.name=vllm \
+  actor_rollout_ref.rollout.mode=async \
+  actor_rollout_ref.rollout.nnodes="$ROLLOUT_NNODES" \
+  actor_rollout_ref.rollout.n_gpus_per_node="$ROLLOUT_NGPUS" \
+  +actor_rollout_ref.rollout.custom.node_label="$ROLLOUT_NODE_LABEL" \
+  actor_rollout_ref.rollout.n="$N" \
+  actor_rollout_ref.rollout.temperature=1.0 \
+  actor_rollout_ref.rollout.top_p=1.0 \
+  actor_rollout_ref.rollout.top_k=-1 \
+  actor_rollout_ref.rollout.val_kwargs.do_sample=True \
+  actor_rollout_ref.rollout.val_kwargs.temperature=1.0 \
+  actor_rollout_ref.rollout.val_kwargs.top_p="$VAL_TOP_P" \
+  actor_rollout_ref.rollout.val_kwargs.top_k=-1 \
+  actor_rollout_ref.rollout.val_kwargs.n="$VAL_N" \
+  actor_rollout_ref.rollout.gpu_memory_utilization="$UTIL" \
+  actor_rollout_ref.rollout.tensor_model_parallel_size="$TP" \
+  actor_rollout_ref.rollout.load_format=safetensors \
+  +actor_rollout_ref.rollout.enable_sleep_mode=False \
+  actor_rollout_ref.rollout.free_cache_engine=False \
+  actor_rollout_ref.rollout.enable_prefix_caching=True \
+  actor_rollout_ref.rollout.calculate_log_probs=True \
+  actor_rollout_ref.rollout.topk_log_probs="$TOPK_LOG_PROBS" \
+  actor_rollout_ref.rollout.max_num_batched_tokens="$MAX_BATCHED_TOKS" \
+  actor_rollout_ref.rollout.disable_log_stats=False \
+  actor_rollout_ref.rollout.max_num_seqs="$MAX_NUM_SEQS" \
+  +actor_rollout_ref.rollout.limit_images=400 \
+  actor_rollout_ref.rollout.max_model_len="$MAX_MODEL_LEN" \
+  +actor_rollout_ref.rollout.engine_kwargs.vllm.mm_device_do_normalize=False \
+  +actor_rollout_ref.rollout.engine_kwargs.vllm.disable_custom_all_reduce=True \
+  actor_rollout_ref.rollout.checkpoint_engine.backend=nccl \
+  actor_rollout_ref.rollout.checkpoint_engine.update_weights_bucket_megabytes="$BUCKET_MB" \
+  +actor_rollout_ref.rollout.checkpoint_engine.engine_kwargs.nccl.rebuild_group=True \
+  actor_rollout_ref.rollout.log_prob_use_dynamic_bsz=True \
+  actor_rollout_ref.rollout.log_prob_max_token_len_per_gpu="$TOK_PER_GPU" \
+  "${MTP_ROLLOUT_ARGS[@]}" \
+  "${KV_ROLLOUT_ARGS[@]}" \
+  actor_rollout_ref.rollout.agent.default_agent_loop=rstack \
+  actor_rollout_ref.rollout.agent.num_workers="$WORKERS" \
+  actor_rollout_ref.rollout.agent.agent_loop_config_path="$R/examples/verl/agent_loops.yaml" \
+  transfer_queue.backend.SimpleStorage.num_data_storage_units="$TQ_STORAGE_UNITS" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.CC=/usr/bin/gcc" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.CXX=/usr/bin/g++" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.CUDA_HOME=/home/hal-shared/AFD/cuda-13.0" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.PATH=$VENV/bin:/home/hal-shared/AFD/cuda-13.0/bin:/usr/bin:/bin" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.LIBRARY_PATH=/var/tmp/hal-shao-driver-lib:/home/hal-shared/AFD/cuda-13.0/lib64" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.TRITON_CACHE_DIR=/var/tmp/hal-shao-triton" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.FLASHINFER_WORKSPACE_BASE=/var/tmp/hal-shao-flashinfer" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=$VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS=$VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS='4'" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.HF_HOME=/home/hal-shared/yuxuan-afd/shared/models/hf" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.HF_HUB_OFFLINE='1'" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.RAY_AUTH_MODE=disabled" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.HF_MODULES_CACHE=$HF_MODULES_CACHE" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.PYTHONPATH=$VERL_SRC:$VEOMNI_SRC:$R:$HF_MODULES_CACHE" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_RUNS=$RSTACK_RUNS" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_RECORD_MODE=$RSTACK_RECORD_MODE" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_FLEET_MAX_USES='$RSTACK_FLEET_MAX_USES'" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_MNNVL_ENABLE='$NCCL_MNNVL_ENABLE'" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_CUMEM_ENABLE='1'" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_LAUNCH_ORDER_IMPLICIT='1'" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.VLLM_ALLREDUCE_USE_FLASHINFER='0'" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.TOKENIZERS_PARALLELISM='false'" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.VEOMNI_COMPILE_HYPER_CONN='$VEOMNI_COMPILE_HYPER_CONN'" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH=$OUT/metrics.jsonl" \
+  "+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_MODE=$WANDB_MODE" \
+  ${WANDB_API_KEY:+"+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_API_KEY=$WANDB_API_KEY"} \
+  trainer.v1.trainer_mode=separate_async \
+  trainer.v1.separate_async.parameter_sync_step="$PARAM_SYNC_STEP" \
+  trainer.v1.separate_async.watermark_batches="$WATERMARK_BATCHES" \
+  trainer.v1.separate_async.max_outstanding_batches="$MAX_OUTSTANDING_BATCHES" \
+  trainer.v1.separate_async.hybrid_rollout.enable_switch=False \
+  trainer.v1.sampler.max_off_policy_threshold="$MAX_OFF_POLICY_THRESHOLD" \
+  trainer.v1.sampler.max_off_policy_strategy="$MAX_OFF_POLICY_STRATEGY" \
+  +trainer.node_label="$TRAINER_NODE_LABEL" \
+  trainer.logger="$LOGGER" \
+  trainer.project_name=rstack-rl-qwen4-nvl72 \
+  trainer.experiment_name="$TAG" \
+  trainer.n_gpus_per_node="$TRAINER_NGPUS" \
+  trainer.nnodes="$TRAINER_NNODES" \
+  trainer.total_epochs=10 \
+  trainer.total_training_steps="$STEPS" \
+  trainer.test_freq="$TEST_FREQ" \
+  trainer.save_freq="$SAVE_FREQ" \
+  trainer.max_actor_ckpt_to_keep="$MAX_CKPTS" \
+  trainer.val_before_train="$VAL_BEFORE" \
+  trainer.default_local_dir="$OUT/ckpt" \
+  "$@"

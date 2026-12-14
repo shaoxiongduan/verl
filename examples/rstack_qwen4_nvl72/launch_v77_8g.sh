@@ -1,0 +1,60 @@
+#!/usr/bin/env bash
+set -euo pipefail
+TAG="async_sc_qwen4_v77_8g_4t4r_b12_seqm_bin_reinf_c38_t24k"
+RUN_DIR="/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/$TAG"
+PY="/home/hal-shared/yuxuan-afd/.conda/miniforge3/envs/minisgl-cuda130-fi0611/bin/python"
+exec "$PY" -u /home/hal-shared/yuxuan-afd/shared/code/hal-shao/scripts/launch_async_sc_nvl72.py \
+  --trainer-nodes 10.244.4.4 \
+  --rollout-nodes 10.244.21.226 \
+  --tag "$TAG" \
+  --curriculum v76_clean38_strat6_t24k \
+  --port 6460 \
+  --trainer-ngpus 4 \
+  --rollout-ngpus 4 \
+  --tp 1 \
+  --ep 4 \
+  --sp 2 \
+  --ple 4 \
+  --batch 12 \
+  --param-sync-step 1 \
+  --lr 2.0e-6 \
+  --lr-scheduler cosine \
+  --lr-min 8.0e-7 \
+  --lr-warmup 5 \
+  --weight-decay 0.01 \
+  --norm-adv-std True \
+  --loss-agg-mode seq-mean-token-mean \
+  --loss-type reinforce \
+  --filter-groups True \
+  --filter-groups-metric raw_reward \
+  --use-kl-loss False \
+  --freeze-vision True \
+  --kv-cache-dtype nvfp4 \
+  --rollout-is token \
+  --rollout-is-threshold 2.0 \
+  --topk-log-probs 64 \
+  --data-shuffle False \
+  --val-n 4 \
+  --val-top-p 1.0 \
+  --record-mode sample \
+  --n 8 \
+  --workers 12 \
+  --steps 120 \
+  --save-freq 10 \
+  --max-ckpts 6 \
+  --test-freq 20 \
+  --resp-len 131072 \
+  --util 0.80 \
+  --param-offload False \
+  --optim-offload False \
+  --optim-state-offload cpu \
+  --swap-mem-frac 0.35 \
+  --async-act-offload False \
+  --watermark-batches 1.0 \
+  --max-outstanding-batches 1.25 \
+  --max-off-policy-threshold 4 \
+  --max-off-policy-strategy drop \
+  --bucket-mb 1024 \
+  --tq-storage-units 8 \
+  --fleet-max-uses 4 \
+  > "$RUN_DIR/launcher.log" 2>&1
