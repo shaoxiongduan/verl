@@ -2741,12 +2741,27 @@ def compute_policy_loss_bypass_mode(
 
     # Compute IS weights and rejection mask
     # Note: For PPO-clip, we still compute IS weights for metrics, but don't apply them
+    has_valid_tokens = bool(response_mask.any())
+    if has_valid_tokens:
+        corr_mask = response_mask
+    else:
+        # Microbatch has all-zero response_mask (e.g., a size-1 microbatch containing an
+        # excluded cut-pass trajectory whose response_mask was zeroed). Use non-zero rollout
+        # tokens (or position-0 fallback) strictly for no-grad diagnostic metrics so
+        # Metric.aggregate_dp sees identical keys/lengths across DP ranks, while keeping
+        # effective_mask all-zero so policy loss and gradients are strictly 0.0.
+        corr_mask = rollout_log_prob != 0
+        if not corr_mask.any():
+            corr_mask = torch.zeros_like(response_mask, dtype=torch.bool)
+            if corr_mask.shape[-1] > 0:
+                corr_mask[:, 0] = True
+
     with torch.no_grad():
         rollout_is_weights_proto, modified_response_mask, rollout_metrics = (
             compute_rollout_correction_and_rejection_mask(
                 old_log_prob=log_prob,  # Current policy (for IS ratio: π_current / π_rollout)
                 rollout_log_prob=rollout_log_prob,  # Rollout policy
-                response_mask=response_mask,
+                response_mask=corr_mask,
                 rollout_is=rollout_is,
                 rollout_is_threshold=rollout_is_threshold,
                 rollout_is_batch_normalize=rollout_is_batch_normalize,
@@ -2758,8 +2773,8 @@ def compute_policy_loss_bypass_mode(
     # Extract IS weights tensor (or None if disabled)
     computed_is_weights = rollout_is_weights_proto.batch["rollout_is_weights"] if rollout_is_weights_proto else None
 
-    # Apply rejection mask (RS + veto)
-    effective_mask = modified_response_mask
+    # Apply rejection mask (RS + veto); preserve all-zero mask if microbatch had no valid tokens
+    effective_mask = modified_response_mask if has_valid_tokens else response_mask
 
     # Dispatch to appropriate loss function based on loss_type
     if loss_type == "reinforce":
