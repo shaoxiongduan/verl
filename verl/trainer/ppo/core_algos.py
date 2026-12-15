@@ -263,6 +263,27 @@ def compute_gae_advantage_return(
     return advantages, returns
 
 
+def _cfg_get(cfg: Any, key: str, default: Any = None) -> Any:
+    if cfg is None:
+        return default
+    if hasattr(cfg, "get"):
+        val = cfg.get(key, default)
+        return default if val is None else val
+    val = getattr(cfg, key, default)
+    return default if val is None else val
+
+
+def _resolve_adv_norm_mode(norm_adv_by_std_in_grpo: bool, config: Optional[AlgoConfig | DictConfig]) -> str:
+    mode = None
+    if config is not None:
+        mode = config.get("adv_norm_mode", None) if hasattr(config, "get") else getattr(config, "adv_norm_mode", None)
+    if mode is None:
+        return "group" if norm_adv_by_std_in_grpo else "none"
+    if mode not in ("group", "none", "batch"):
+        raise ValueError(f"Invalid adv_norm_mode: {mode!r}. Expected one of 'group', 'none', 'batch'.")
+    return str(mode)
+
+
 # NOTE(sgm): this implementation only consider outcome supervision, where the reward is a scalar.
 @register_adv_est(AdvantageEstimator.GRPO)  # or simply: @register_adv_est("grpo")
 def compute_grpo_outcome_advantage(
@@ -272,10 +293,24 @@ def compute_grpo_outcome_advantage(
     epsilon: float = 1e-6,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
+    non_tensor_batch: Optional[dict[str, Any]] = None,
+    global_steps: int = 0,
+    metrics_out: Optional[dict[str, float]] = None,
+    excluded_mask_out: Optional[list[bool]] = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """
     Compute advantage for GRPO, operating only on Outcome reward
     (with only one scalar reward for each response).
+
+    Supports v10 config-gated length control and ScaleRL/DLER advantage normalization:
+      - ``config.length_control.exclude_cut_passes``: excludes rl_cut_stop passes
+        (``is_rl_cut_stop == True`` and ``raw_reward > cut_pass_reward_threshold``) from both
+        group baseline mean and policy gradient loss, while keeping cut-fails at 0.0.
+      - ``config.length_control.enable_group_rel_shaping``: Kimi K2.5 SR-gated pass-only
+        group-relative soft length shaping with optional Toggle schedule and ``min_pass_reward`` floor.
+      - ``config.adv_norm_mode``: ``"group"`` (default when ``norm_adv_by_std_in_grpo=True``),
+        ``"none"`` (Dr.GRPO when ``norm_adv_by_std_in_grpo=False``), or ``"batch"`` (ScaleRL/DLER
+        batch-wise std normalization of group-centered rewards).
 
     Args:
         token_level_rewards: `(torch.Tensor)`
@@ -287,48 +322,195 @@ def compute_grpo_outcome_advantage(
         epsilon: `(float)`
             small value to avoid division by zero
         norm_adv_by_std_in_grpo: `(bool)`
-            whether to scale the GRPO advantage
+            whether to scale the GRPO advantage (used when ``config.adv_norm_mode`` is None)
         config: `(Optional[AlgoConfig])`
             algorithm configuration object
-
-    Note:
-        If norm_adv_by_std_in_grpo is True, the advantage is scaled by the std, as in the original GRPO.
-        If False, the advantage is not scaled, as in Dr.GRPO (https://arxiv.org/abs/2503.20783).
+        non_tensor_batch: `(Optional[dict[str, Any]])`
+            optional per-sample telemetry dict (``raw_reward``, ``is_rl_cut_stop``, ``assistant_out_tokens``)
+        global_steps: `(int)`
+            current training step (1-indexed), used for optional Kimi K2.5 Toggle schedule
+        metrics_out: `(Optional[dict[str, float]])`
+            optional dict populated with ``training/length_ctrl/*`` metrics when length control is enabled
+        excluded_mask_out: `(Optional[list[bool]])`
+            optional list populated with per-sample cut-pass exclusion booleans
 
     Returns:
         advantages: `(torch.Tensor)`
-            shape is (bs, response_length)
+            shape: (bs, response_length)
         Returns: `(torch.Tensor)`
-            shape is (bs, response_length)
+            shape: (bs, response_length)
     """
-    scores = token_level_rewards.sum(dim=-1)
+    adv_norm_mode = _resolve_adv_norm_mode(norm_adv_by_std_in_grpo, config)
+    length_ctrl = None
+    if config is not None:
+        length_ctrl = (
+            config.get("length_control", None) if hasattr(config, "get") else getattr(config, "length_control", None)
+        )
+    exclude_cut_passes = bool(_cfg_get(length_ctrl, "exclude_cut_passes", False))
+    enable_group_rel = bool(_cfg_get(length_ctrl, "enable_group_rel_shaping", False))
+    use_length_ctrl = exclude_cut_passes or enable_group_rel
 
-    id2score = defaultdict(list)
-    id2mean = {}
-    id2std = {}
+    scores = token_level_rewards.sum(dim=-1).clone()
 
     with torch.no_grad():
         bsz = scores.shape[0]
+        id2indices: dict[Any, list[int]] = defaultdict(list)
         for i in range(bsz):
-            id2score[index[i]].append(scores[i])
-        for idx in id2score:
-            if len(id2score[idx]) == 1:
-                id2mean[idx] = torch.tensor(0.0)
-                id2std[idx] = torch.tensor(1.0)
-            elif len(id2score[idx]) > 1:
-                scores_tensor = torch.stack(id2score[idx])
-                id2mean[idx] = torch.mean(scores_tensor)
-                id2std[idx] = torch.std(scores_tensor)
-            else:
-                raise ValueError(f"no score in prompt index: {idx}")
-        for i in range(bsz):
-            if norm_adv_by_std_in_grpo:
-                scores[i] = (scores[i] - id2mean[index[i]]) / (id2std[index[i]] + epsilon)
-            else:
-                scores[i] = scores[i] - id2mean[index[i]]
-        scores = scores.unsqueeze(-1) * response_mask
+            id2indices[index[i]].append(i)
 
-    return scores, scores
+        excluded = [False] * bsz
+
+        if use_length_ctrl:
+            ntb = non_tensor_batch or {}
+            raw_reward_arr = ntb.get("raw_reward", None)
+            cut_stop_arr = ntb.get("is_rl_cut_stop", None)
+            out_tok_arr = ntb.get("assistant_out_tokens", None)
+
+            raw_rewards = [
+                float(raw_reward_arr[i])
+                if (raw_reward_arr is not None and raw_reward_arr[i] is not None)
+                else float(scores[i].item())
+                for i in range(bsz)
+            ]
+            is_rl_cut_stop = [
+                bool(cut_stop_arr[i]) if (cut_stop_arr is not None and cut_stop_arr[i] is not None) else False
+                for i in range(bsz)
+            ]
+            assistant_out_tokens = [
+                float(out_tok_arr[i])
+                if (out_tok_arr is not None and out_tok_arr[i] is not None)
+                else float(response_mask[i].sum().item())
+                for i in range(bsz)
+            ]
+
+            cut_pass_thresh = float(_cfg_get(length_ctrl, "cut_pass_reward_threshold", 0.5))
+            cut_pass_excluded_count = 0
+            cut_fail_count = 0
+            for i in range(bsz):
+                if is_rl_cut_stop[i]:
+                    if raw_rewards[i] > cut_pass_thresh:
+                        if exclude_cut_passes:
+                            excluded[i] = True
+                            cut_pass_excluded_count += 1
+                    else:
+                        cut_fail_count += 1
+
+            sr_gate_threshold = float(_cfg_get(length_ctrl, "sr_gate_threshold", 0.50))
+            group_rel_max_penalty = float(_cfg_get(length_ctrl, "group_rel_max_penalty", 0.25))
+            group_rel_percentile = float(_cfg_get(length_ctrl, "group_rel_percentile", 50.0))
+            group_rel_spread_floor = float(_cfg_get(length_ctrl, "group_rel_spread_floor", 8000.0))
+            min_pass_reward = float(_cfg_get(length_ctrl, "min_pass_reward", 0.60))
+            toggle_period_steps = int(_cfg_get(length_ctrl, "toggle_period_steps", 0))
+
+            if toggle_period_steps > 0:
+                step_idx = max(int(global_steps), 1) - 1
+                toggle_active = ((step_idx // toggle_period_steps) % 2) == 0
+            else:
+                toggle_active = True
+
+            num_groups = len(id2indices)
+            num_gated_groups = 0
+            clean_pass_penalties: list[float] = []
+            clean_pass_out_toks: list[float] = []
+
+            for group_idxs in id2indices.values():
+                valid_idxs = [i for i in group_idxs if not excluded[i]]
+                clean_pass_idxs = [i for i in valid_idxs if raw_rewards[i] > cut_pass_thresh]
+                clean_pass_out_toks.extend(assistant_out_tokens[i] for i in clean_pass_idxs)
+
+                group_sr = (sum(raw_rewards[i] for i in valid_idxs) / len(valid_idxs)) if valid_idxs else 0.0
+                gate_fired = (
+                    enable_group_rel
+                    and toggle_active
+                    and len(valid_idxs) > 0
+                    and group_sr >= sr_gate_threshold
+                    and len(clean_pass_idxs) >= 2
+                )
+                if gate_fired:
+                    num_gated_groups += 1
+                    pass_lengths = [assistant_out_tokens[i] for i in clean_pass_idxs]
+                    budget = float(np.percentile(pass_lengths, group_rel_percentile))
+                    max_excess = max(pass_lengths) - budget
+                    denom = max(group_rel_spread_floor, max_excess)
+                    for i in clean_pass_idxs:
+                        excess = max(0.0, assistant_out_tokens[i] - budget)
+                        raw_pen = (group_rel_max_penalty * min(1.0, excess / denom)) if denom > 0.0 else 0.0
+                        cur_score = float(scores[i].item())
+                        max_additional_pen = max(0.0, cur_score - min_pass_reward)
+                        applied_pen = min(raw_pen, max_additional_pen)
+                        scores[i] = scores[i] - applied_pen
+                        clean_pass_penalties.append(applied_pen)
+                else:
+                    clean_pass_penalties.extend(0.0 for _ in clean_pass_idxs)
+
+            if metrics_out is not None:
+                metrics_out.update(
+                    {
+                        "training/length_ctrl/cut_pass_excluded_count": float(cut_pass_excluded_count),
+                        "training/length_ctrl/cut_fail_count": float(cut_fail_count),
+                        "training/length_ctrl/sr_gated_groups_frac": (
+                            float(num_gated_groups / num_groups) if num_groups > 0 else 0.0
+                        ),
+                        "training/length_ctrl/mean_pass_penalty": (
+                            float(np.mean(clean_pass_penalties)) if clean_pass_penalties else 0.0
+                        ),
+                        "training/length_ctrl/mean_clean_pass_out_tok": (
+                            float(np.mean(clean_pass_out_toks)) if clean_pass_out_toks else 0.0
+                        ),
+                        "training/length_ctrl/toggle_active": 1.0 if toggle_active else 0.0,
+                    }
+                )
+
+        if excluded_mask_out is not None:
+            excluded_mask_out.clear()
+            excluded_mask_out.extend(excluded)
+
+        centered = torch.zeros_like(scores)
+        id2std: dict[Any, torch.Tensor] = {}
+        for idx, group_idxs in id2indices.items():
+            valid_idxs = [i for i in group_idxs if not excluded[i]]
+            if len(valid_idxs) == 0:
+                id2std[idx] = scores.new_tensor(1.0)
+            elif len(valid_idxs) == 1:
+                if len(group_idxs) == 1:
+                    # Preserve original ungrouped n=1 GRPO behavior (mean=0.0, std=1.0).
+                    centered[valid_idxs[0]] = scores[valid_idxs[0]]
+                else:
+                    # Exclusions reduced a multi-rollout group to a single rollout -> zero-center.
+                    centered[valid_idxs[0]] = 0.0
+                id2std[idx] = scores.new_tensor(1.0)
+            else:
+                valid_scores = scores[valid_idxs]
+                g_mean = torch.mean(valid_scores)
+                id2std[idx] = torch.std(valid_scores)
+                for i in valid_idxs:
+                    centered[i] = scores[i] - g_mean
+
+        if adv_norm_mode == "group":
+            adv = torch.zeros_like(scores)
+            for i in range(bsz):
+                if not excluded[i]:
+                    adv[i] = centered[i] / (id2std[index[i]] + epsilon)
+        elif adv_norm_mode == "none":
+            adv = centered
+        elif adv_norm_mode == "batch":
+            valid_mask = torch.tensor([not ex for ex in excluded], device=scores.device, dtype=torch.bool)
+            adv = torch.zeros_like(scores)
+            if valid_mask.any():
+                valid_centered = centered[valid_mask]
+                batch_std = torch.std(valid_centered, unbiased=False)
+                adv[valid_mask] = valid_centered / (batch_std + epsilon)
+        else:
+            raise ValueError(f"Unsupported adv_norm_mode: {adv_norm_mode!r}")
+
+        effective_mask = response_mask
+        if any(excluded):
+            effective_mask = response_mask.clone()
+            excluded_t = torch.tensor(excluded, device=response_mask.device, dtype=torch.bool)
+            effective_mask[excluded_t] = 0
+        advantages = adv.unsqueeze(-1) * effective_mask
+
+    return advantages, advantages
 
 
 @register_adv_est(AdvantageEstimator.GRPO_VECTORIZED)
@@ -1145,6 +1327,8 @@ def agg_loss(
     batch_num_tokens: Optional[int] = None,
     global_batch_size: Optional[int] = None,
     loss_scale_factor: Optional[int] = None,
+    prompt_token_weight: Optional[torch.Tensor] = None,
+    prompt_ids: Optional[Any] = None,
 ):
     """
     Aggregate the loss across global batch to ensure the loss is invariant to fsdp/megatron parallelism.
@@ -1162,6 +1346,10 @@ def agg_loss(
         global_batch_size: global batch size
         loss_scale_factor: scale factor for "seq-mean-token-sum-norm" mode. If None, uses loss_mask.shape[-1].
             Set this to a constant value to ensure consistent normalization throughout training.
+        prompt_token_weight: per-sample token weights ``1 / (B * T_{g(i)})`` of shape ``(bs,)`` for
+            ``"prompt-mean-token-mean"`` / ``"prompt-level"`` aggregation across micro-batches and DP ranks.
+        prompt_ids: per-sample prompt group identifiers (length ``bs``) used to compute prompt-level weights
+            locally when ``prompt_token_weight`` is None and ``dp_size == 1``.
 
     Returns:
         loss: `a scalar torch.Tensor`
@@ -1172,7 +1360,11 @@ def agg_loss(
             if dp_size > 1:
                 raise ValueError("(global) batch_num_tokens is required when dp_size > 1")
             batch_num_tokens = loss_mask.sum()
-        loss = verl_F.masked_sum(loss_mat, loss_mask) / batch_num_tokens * dp_size
+        if isinstance(batch_num_tokens, torch.Tensor):
+            denom = batch_num_tokens.clamp(min=1)
+        else:
+            denom = max(batch_num_tokens, 1)
+        loss = verl_F.masked_sum(loss_mat, loss_mask) / denom * dp_size
     elif loss_agg_mode == "token-sum":
         # DDP/FSDP average gradients across data-parallel ranks. Scaling each
         # rank's local token sum by dp_size makes the reduced gradient equal to
@@ -1200,6 +1392,29 @@ def agg_loss(
                 raise ValueError("global_batch_size is required when dp_size > 1")
             global_batch_size = seq_mask.sum()
         loss = verl_F.masked_sum(seq_losses, seq_mask) / global_batch_size * dp_size  # seq-mean
+    elif loss_agg_mode in ("prompt-mean-token-mean", "prompt-level"):
+        seq_losses = torch.sum(loss_mat * loss_mask, dim=-1)  # (bs,)
+        if prompt_token_weight is not None:
+            weights = prompt_token_weight.to(device=loss_mat.device, dtype=loss_mat.dtype)
+        else:
+            if dp_size > 1:
+                raise ValueError("prompt_token_weight is required for prompt-level loss aggregation when dp_size > 1")
+            if prompt_ids is None:
+                raise ValueError("prompt_token_weight or prompt_ids is required for prompt-level loss aggregation")
+            uids = prompt_ids.tolist() if hasattr(prompt_ids, "tolist") else list(prompt_ids)
+            seq_tokens = loss_mask.sum(dim=-1).detach().float().cpu().tolist()
+            group_tokens: dict[Any, float] = {}
+            for uid, tok in zip(uids, seq_tokens, strict=True):
+                group_tokens[uid] = group_tokens.get(uid, 0.0) + float(tok)
+            active_groups = sum(1 for total in group_tokens.values() if total > 0.0)
+            weights_list = [
+                (1.0 / (active_groups * group_tokens[uid]))
+                if (active_groups > 0 and group_tokens[uid] > 0.0 and tok > 0.0)
+                else 0.0
+                for uid, tok in zip(uids, seq_tokens, strict=True)
+            ]
+            weights = torch.tensor(weights_list, device=loss_mat.device, dtype=loss_mat.dtype)
+        loss = torch.sum(seq_losses * weights) * dp_size
     else:
         raise ValueError(f"Invalid loss_agg_mode: {loss_agg_mode}")
 
@@ -2154,6 +2369,7 @@ def compute_value_loss(
     batch_num_tokens: Optional[int] = None,
     global_batch_size: Optional[int] = None,
     loss_scale_factor: Optional[int] = None,
+    prompt_token_weight: Optional[torch.Tensor] = None,
 ):
     """
     Compute the clipped value-function loss for PPO.
@@ -2201,6 +2417,7 @@ def compute_value_loss(
         batch_num_tokens=batch_num_tokens,
         global_batch_size=global_batch_size,
         loss_scale_factor=loss_scale_factor,
+        prompt_token_weight=prompt_token_weight,
     )
     vf_clipfrac = verl_F.masked_mean(torch.gt(vf_losses2, vf_losses1).float(), response_mask)
     return vf_loss, vf_clipfrac

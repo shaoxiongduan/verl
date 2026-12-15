@@ -48,7 +48,7 @@ from verl.utils.tensor.torch_functional import logprobs_from_logits
 from verl.workers.config import AutomodelEngineConfig, AutomodelOptimizerConfig, CheckpointConfig, HFModelConfig
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
+from ..utils import detach_tree, maybe_assign_prompt_token_weights, postprocess_batch_func, prepare_micro_batches
 from .utils import (
     build_automodel_model,
     build_distributed_config_from_engine_config,
@@ -230,6 +230,7 @@ class AutomodelEngine(BaseEngine):
         )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+        maybe_assign_prompt_token_weights(data, loss_function=loss_function, dp_group=self.get_data_parallel_group())
 
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True

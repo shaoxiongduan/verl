@@ -119,6 +119,42 @@ algorithm:
   # Whether to normalize advantages by std (specific to GRPO)
   norm_adv_by_std_in_grpo: True
 
+  # Advantage normalization mode for GRPO: null (use norm_adv_by_std_in_grpo), "group", "none", or "batch" (ScaleRL/DLER)
+  adv_norm_mode: null
+
+  # Length control configuration (surgical cut-pass exclusion & Kimi K2.5 SR-gated group-relative shaping)
+  length_control:
+
+    # Required when using verl.utils.omega_conf_to_dataclass to instantiate dataclass configs
+    _target_: verl.trainer.config.LengthControlConfig
+
+    # Exclude rl_cut_stop passes from both group baseline mean and policy gradient loss (cut-fails stay at 0.0)
+    exclude_cut_passes: False
+
+    # Raw reward threshold separating pass (> threshold) from fail (<= threshold)
+    cut_pass_reward_threshold: 0.5
+
+    # Enable Kimi K2.5 SR-gated pass-only group-relative soft length shaping
+    enable_group_rel_shaping: False
+
+    # Fire group-relative length shaping only on groups with non-excluded raw_reward.mean() >= threshold and >=2 clean passes
+    sr_gate_threshold: 0.50
+
+    # Maximum penalty applied by group-relative length shaping to the longest passing rollout in a gated group
+    group_rel_max_penalty: 0.25
+
+    # Percentile of clean passing assistant_out_tokens used as the group length budget (50.0 = median)
+    group_rel_percentile: 50.0
+
+    # Minimum spread denominator (tokens) so tiny length spreads never trigger large penalties
+    group_rel_spread_floor: 8000
+
+    # Minimum reward floor after combined per-episode DAPO + group-relative shaping for every clean pass
+    min_pass_reward: 0.60
+
+    # Optional Kimi K2.5 Toggle schedule: 0 = always SR-gated; >0 alternates m steps active / m steps unconstrained
+    toggle_period_steps: 0
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 

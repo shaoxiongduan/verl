@@ -18,7 +18,7 @@ from typing import Any, Optional
 from verl.base_config import BaseConfig
 from verl.workers.config.rollout_correction import RolloutCorrectionConfig
 
-__all__ = ["AlgoConfig", "FilterGroupsConfig", "KLControlConfig", "RolloutCorrectionConfig"]
+__all__ = ["AlgoConfig", "FilterGroupsConfig", "KLControlConfig", "LengthControlConfig", "RolloutCorrectionConfig"]
 
 
 @dataclass
@@ -62,6 +62,36 @@ class FilterGroupsConfig(BaseConfig):
 
 
 @dataclass
+class LengthControlConfig(BaseConfig):
+    """Configuration for v10 surgical cut-pass exclusion and Kimi K2.5 SR-gated group-relative length shaping.
+
+    All features default to disabled (100% backward-compatible).
+    """
+
+    exclude_cut_passes: bool = False
+    cut_pass_reward_threshold: float = 0.5
+    enable_group_rel_shaping: bool = False
+    sr_gate_threshold: float = 0.50
+    group_rel_max_penalty: float = 0.25
+    group_rel_percentile: float = 50.0
+    group_rel_spread_floor: int = 8000
+    min_pass_reward: float = 0.60
+    toggle_period_steps: int = 0
+
+    def __post_init__(self):
+        if not (0.0 <= self.sr_gate_threshold <= 1.0):
+            raise ValueError(f"sr_gate_threshold must be in [0, 1], got {self.sr_gate_threshold}")
+        if self.group_rel_max_penalty < 0.0:
+            raise ValueError(f"group_rel_max_penalty must be >= 0, got {self.group_rel_max_penalty}")
+        if not (0.0 <= self.group_rel_percentile <= 100.0):
+            raise ValueError(f"group_rel_percentile must be in [0, 100], got {self.group_rel_percentile}")
+        if self.group_rel_spread_floor < 0:
+            raise ValueError(f"group_rel_spread_floor must be >= 0, got {self.group_rel_spread_floor}")
+        if self.toggle_period_steps < 0:
+            raise ValueError(f"toggle_period_steps must be >= 0, got {self.toggle_period_steps}")
+
+
+@dataclass
 class AlgoConfig(BaseConfig):
     """Configuration for the algorithm.
 
@@ -100,6 +130,8 @@ class AlgoConfig(BaseConfig):
     lam: float = 1.0
     adv_estimator: str = "gae"
     norm_adv_by_std_in_grpo: bool = True
+    adv_norm_mode: Optional[str] = None
+    length_control: LengthControlConfig = field(default_factory=LengthControlConfig)
     use_kl_in_reward: bool = False
     kl_penalty: str = "kl"
     kl_ctrl: KLControlConfig = field(default_factory=KLControlConfig)
@@ -115,3 +147,9 @@ class AlgoConfig(BaseConfig):
     # gdpo_reward_weights: per-dimension weights for aggregation (default: equal weights).
     gdpo_reward_keys: Optional[list[str]] = None
     gdpo_reward_weights: Optional[list[float]] = None
+
+    def __post_init__(self):
+        if self.adv_norm_mode is not None and self.adv_norm_mode not in ("group", "none", "batch"):
+            raise ValueError(
+                f"Invalid adv_norm_mode: {self.adv_norm_mode!r}. Expected None, 'group', 'none', or 'batch'."
+            )

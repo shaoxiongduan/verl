@@ -49,6 +49,8 @@ class MetricsAggregator:
                 "training/rollout_failure/evicted_samples",
                 "validation/rollout_failure/evicted_samples",
                 "training/rollout_logprobs_mismatch_count",
+                "training/length_ctrl/cut_pass_excluded_count",
+                "training/length_ctrl/cut_fail_count",
             ],
             "last": [
                 "training/global_step",
@@ -156,6 +158,7 @@ def compute_advantage_for_multi_trajectories(
     num_repeat: int = 1,
     norm_adv_by_std_in_grpo: bool = True,
     config: Any = None,
+    global_steps: int = 0,
 ) -> DataProto:
     """Compute GRPO advantages from each session's final output. For non-GRPO
     estimators, such as GAE, are delegated to the original compute_advantage() unchanged.
@@ -175,6 +178,7 @@ def compute_advantage_for_multi_trajectories(
             num_repeat=num_repeat,
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
             config=config,
+            global_steps=global_steps,
         )
 
     # final session of each agent loop: {uid}_{session_id} => (index, row_index)
@@ -206,9 +210,23 @@ def compute_advantage_for_multi_trajectories(
         num_repeat=num_repeat,
         norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
         config=config,
+        global_steps=global_steps,
     )
     first_nnz_indices = final_data.batch["response_mask"].argmax(dim=1)
     final_scores = final_data.batch["advantages"][torch.arange(len(final_data)), first_nnz_indices]
+
+    final_excluded = final_data.meta_info.get("length_ctrl_excluded_mask", None)
+    if final_excluded and any(final_excluded):
+        row_excluded = [bool(final_excluded[idx]) for idx in row_to_local_index]
+        updated_mask = data.batch["response_mask"].clone()
+        excluded_t = torch.tensor(row_excluded, device=updated_mask.device, dtype=torch.bool)
+        updated_mask[excluded_t] = 0
+        data.batch["response_mask"] = updated_mask
+        data.meta_info["length_ctrl_excluded_mask"] = row_excluded
+
+    length_ctrl_metrics = final_data.meta_info.get("length_ctrl_metrics", None)
+    if length_ctrl_metrics:
+        data.meta_info["length_ctrl_metrics"] = length_ctrl_metrics
 
     # scatter final scores to all rows in batch data
     scores = final_scores[row_to_local_index]

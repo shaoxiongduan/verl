@@ -51,7 +51,7 @@ from verl.workers.engine.veomni.utils.fused_kernel import patch_veomni_forward_w
 
 from ..base import BaseEngineCtx, EngineRegistry
 from ..fsdp.transformer_impl import FSDPEngine, FSDPEngineWithLMHead, FSDPEngineWithValueHead
-from ..utils import postprocess_batch_func, prepare_micro_batches
+from ..utils import maybe_assign_prompt_token_weights, postprocess_batch_func, prepare_micro_batches
 from .utils.router_replay import RouterReplayAction, VeOmniRouterReplay
 from .utils.veomni_utils import (
     VL_TYPE2INDEX,
@@ -623,6 +623,7 @@ class VeOmniEngine(FSDPEngine):
         )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+        maybe_assign_prompt_token_weights(data, loss_function=loss_function, dp_group=self.get_data_parallel_group())
 
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True

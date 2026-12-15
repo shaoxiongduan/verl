@@ -78,6 +78,11 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
     config.global_batch_info["batch_num_tokens"] = data["batch_num_tokens"]
     config.global_batch_info["global_batch_size"] = data["global_batch_size"]
     config.global_batch_info["loss_scale_factor"] = config.loss_scale_factor
+    has_prompt_token_weight = "prompt_token_weight" in data
+    if has_prompt_token_weight:
+        config.global_batch_info["prompt_token_weight"] = data["prompt_token_weight"]
+    else:
+        config.global_batch_info.pop("prompt_token_weight", None)
 
     # assumes that if any of the global batch info is set, the policy_loss_fn will
     # normalize using dp_size/global_bsz/global_token; in this case, metric aggregation should be SUM
@@ -87,6 +92,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         or data["batch_num_tokens"] is not None
         or data["global_batch_size"] is not None
         or config.loss_scale_factor is not None
+        or has_prompt_token_weight
     ):
         metric_aggregation = AggregationType.SUM
     else:
@@ -210,6 +216,7 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
     dp_size = data["dp_size"]
     batch_num_tokens = data["batch_num_tokens"]
     global_batch_size = data["global_batch_size"]
+    prompt_token_weight = data["prompt_token_weight"] if "prompt_token_weight" in data else None
 
     # When the loss is normalized over the global batch, each micro-batch contributes a partial sum,
     # so the loss metric must be aggregated with SUM to reflect the global-batch mean.
@@ -218,6 +225,7 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
         or batch_num_tokens is not None
         or global_batch_size is not None
         or config.loss_scale_factor is not None
+        or prompt_token_weight is not None
     ):
         metric_aggregation = AggregationType.SUM
     else:
@@ -240,6 +248,7 @@ def value_loss(config: CriticConfig, model_output, data: TensorDict, dp_group=No
         batch_num_tokens=batch_num_tokens,
         global_batch_size=global_batch_size,
         loss_scale_factor=config.loss_scale_factor,
+        prompt_token_weight=prompt_token_weight,
     )
 
     metrics = {

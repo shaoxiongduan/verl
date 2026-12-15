@@ -85,7 +85,7 @@ from verl.workers.engine.megatron.utils.tensor_parallel import (
 )
 
 from ..base import BaseEngine, BaseEngineCtx, EngineRegistry
-from ..utils import detach_tree, postprocess_batch_func, prepare_micro_batches
+from ..utils import detach_tree, maybe_assign_prompt_token_weights, postprocess_batch_func, prepare_micro_batches
 from .utils.megatron_utils import set_random_seed
 
 logger = logging.getLogger(__file__)
@@ -878,6 +878,11 @@ class MegatronEngine(BaseEngine):
             )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+        maybe_assign_prompt_token_weights(
+            data,
+            loss_function=loss_function,
+            dp_group=None if self.engine_config.dynamic_context_parallel else self.get_data_parallel_group(),
+        )
 
         # Global routed-token count for the per-token-loss regime (consumed in
         # postprocess_micro_batch_func). Static CP replicates real tokens inside

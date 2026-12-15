@@ -1670,6 +1670,7 @@ class PPOTrainer(ABC):
             loss_mask=data.batch["response_mask"],
             loss_agg_mode=actor_config.loss_agg_mode,
             loss_scale_factor=actor_config.loss_scale_factor,
+            prompt_ids=[tq_schema.uid_of(k) for k in batch.keys],
         )
         old_log_prob_metrics = {
             "actor/entropy": entropy_agg.detach().item(),
@@ -1736,12 +1737,44 @@ class PPOTrainer(ABC):
         fields = ["uid", "response_mask", "rm_scores", "rollout_log_probs", "old_log_probs", "ref_log_prob"]
         if self.use_critic:
             fields.append("values")
+        length_ctrl_cfg = self.config.algorithm.get("length_control", None)
+        use_length_ctrl = bool(
+            length_ctrl_cfg is not None
+            and (
+                length_ctrl_cfg.get("exclude_cut_passes", False)
+                or length_ctrl_cfg.get("enable_group_rel_shaping", False)
+            )
+        )
+        if use_length_ctrl:
+            fields.append("extra_fields")
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)
 
+        extra_fields_list = data.pop("extra_fields", None)
         response_mask = data["response_mask"]
         data = DataProto(batch=data.to_padded_tensor())
         data.batch["token_level_scores"] = data.batch["rm_scores"]
         data.non_tensor_batch["uid"] = np.array(data.batch.pop("uid").tolist(), dtype=object)
+
+        if extra_fields_list is not None:
+            raw_extras = extra_fields_list.tolist() if hasattr(extra_fields_list, "tolist") else list(extra_fields_list)
+            raw_rewards = []
+            cut_stops = []
+            out_tokens = []
+            for item in raw_extras:
+                extra = getattr(item, "data", item)
+                info = extra.get("reward_extra_info", {}) if isinstance(extra, dict) else {}
+                raw_r = info.get("raw_reward", extra.get("raw_reward") if isinstance(extra, dict) else None)
+                is_cut = info.get("is_rl_cut_stop", extra.get("is_rl_cut_stop", False) if isinstance(extra, dict) else False)
+                out_tok = info.get(
+                    "assistant_out_tokens",
+                    extra.get("assistant_out_tokens", extra.get("total_out_tokens")) if isinstance(extra, dict) else None,
+                )
+                raw_rewards.append(raw_r)
+                cut_stops.append(bool(is_cut))
+                out_tokens.append(out_tok)
+            data.non_tensor_batch["raw_reward"] = np.array(raw_rewards, dtype=object)
+            data.non_tensor_batch["is_rl_cut_stop"] = np.array(cut_stops, dtype=bool)
+            data.non_tensor_batch["assistant_out_tokens"] = np.array(out_tokens, dtype=object)
 
         # 1. apply kl penalty to rewards
         if self.config.algorithm.use_kl_in_reward:
@@ -1774,20 +1807,28 @@ class PPOTrainer(ABC):
             num_repeat=self.config.actor_rollout_ref.rollout.n,
             norm_adv_by_std_in_grpo=self.config.algorithm.get("norm_adv_by_std_in_grpo", True),
             config=self.config.algorithm,
+            global_steps=self.global_steps,
         )
+        length_ctrl_metrics = data.meta_info.pop("length_ctrl_metrics", None)
+        if length_ctrl_metrics:
+            metrics.update(length_ctrl_metrics)
+        excluded_mask = data.meta_info.pop("length_ctrl_excluded_mask", None)
+        mask_modified_by_length_ctrl = bool(excluded_mask and any(excluded_mask))
 
         # 4. write nested advantages and returns back to TransferQueue
         fields = ["advantages", "returns"]
         if self.config.algorithm.use_kl_in_reward:
             fields.append("token_level_rewards")
-        if rollout_correction:
+        if rollout_correction or mask_modified_by_length_ctrl:
             fields.append("response_mask")
-            if "rollout_is_weights" in data.batch:
+            if rollout_correction and "rollout_is_weights" in data.batch:
                 fields.append("rollout_is_weights")
 
         output = {}
         for field in fields:
             output[field] = response_to_nested(data.batch[field], response_mask)
+        if "response_mask" in output:
+            output["loss_mask"] = output["response_mask"]
         output = TensorDict(output, batch_size=len(batch))
 
         batch = tq.kv_batch_put(keys=batch.keys, partition_id=batch.partition_id, fields=output)
@@ -1845,6 +1886,7 @@ class PPOTrainer(ABC):
             "distillation_use_topk": distillation_use_topk,
             "distillation_only": distillation_only,
             "score_centering": score_centering,
+            "loss_agg_mode": self.config.actor_rollout_ref.actor.get("loss_agg_mode", "token-mean"),
             "global_batch_size": ppo_mini_batch_size,
             "mini_batch_size": ppo_mini_batch_size,
             "epochs": self.config.actor_rollout_ref.actor.ppo_epochs,

@@ -69,6 +69,7 @@ from ..utils import (
     detach_tree,
     pad_packed_inputs,
     postprocess_batch_func,
+    maybe_assign_prompt_token_weights,
     prepare_micro_batches,
 )
 
@@ -408,6 +409,7 @@ class TorchTitanEngine(BaseEngine):
             torch.distributed.all_reduce(batch_num_tokens, op=torch.distributed.ReduceOp.SUM, group=dp_group)
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+        maybe_assign_prompt_token_weights(data, loss_function=loss_function, dp_group=dp_group)
 
         micro_batches, indices = prepare_micro_batches(
             data=data,

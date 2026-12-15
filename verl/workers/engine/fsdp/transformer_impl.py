@@ -82,6 +82,7 @@ from ..utils import (
     detach_tree,
     pad_packed_inputs,
     postprocess_batch_func,
+    maybe_assign_prompt_token_weights,
     prepare_micro_batches,
 )
 from .utils.fsdp_utils import create_device_mesh, get_sharding_strategy, unfuse_moe_params
@@ -690,6 +691,7 @@ class FSDPEngine(BaseEngine):
         )
         tu.assign_non_tensor(data, batch_num_tokens=batch_num_tokens.item())
         tu.assign_non_tensor(data, dp_size=self.get_data_parallel_size())
+        maybe_assign_prompt_token_weights(data, loss_function=loss_function, dp_group=self.get_data_parallel_group())
 
         micro_batches, indices = prepare_micro_batches(
             data=data, dp_group=self.get_data_parallel_group(), same_micro_num_in_dp=True

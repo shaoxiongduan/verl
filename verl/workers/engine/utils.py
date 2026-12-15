@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+from typing import Any, Sequence
+
 import torch
 from tensordict import TensorDict
 
@@ -19,6 +21,74 @@ from verl.utils.dataset.dataset_utils import DatasetPadMode
 from verl.utils.misc.py_functional import append_to_dict
 from verl.utils.tensor import tensordict_utils as tu
 from verl.utils.tensor.seqlen_balancing import rearrange_micro_batches, restore_dynamic_batch
+
+PROMPT_LEVEL_LOSS_AGG_MODES = ("prompt-mean-token-mean", "prompt-level")
+
+
+def compute_prompt_token_weights(
+    uids: Sequence[Any],
+    token_counts: Sequence[float | int],
+    dp_group=None,
+) -> list[float]:
+    """Compute per-sample token weights ``1 / (B * T_{g(i)})`` across DP ranks for prompt-level loss aggregation.
+
+    Each active prompt group ``g`` (total valid tokens ``T_g > 0`` across the global mini-batch)
+    receives equal weight ``1 / B``, and tokens within group ``g`` use ``token-mean`` (``1 / T_g``).
+    Multiplying each micro-batch's weighted token sum by ``dp_size`` then yields the exact global
+    prompt-level loss and gradient regardless of DP sharding or micro-batch splitting.
+    """
+    local_pairs = [(u, float(c)) for u, c in zip(uids, token_counts, strict=True)]
+    if dp_group is not None and torch.distributed.is_initialized() and torch.distributed.get_world_size(dp_group) > 1:
+        gathered: list[list[tuple[Any, float]] | None] = [None] * torch.distributed.get_world_size(dp_group)
+        torch.distributed.all_gather_object(gathered, local_pairs, group=dp_group)
+        all_pairs = [pair for rank_pairs in gathered for pair in rank_pairs]
+    else:
+        all_pairs = local_pairs
+
+    group_tokens: dict[Any, float] = {}
+    for u, c in all_pairs:
+        group_tokens[u] = group_tokens.get(u, 0.0) + c
+
+    active_groups = sum(1 for total in group_tokens.values() if total > 0.0)
+    if active_groups == 0:
+        return [0.0] * len(local_pairs)
+
+    weights = []
+    for u, c in local_pairs:
+        total = group_tokens.get(u, 0.0)
+        weights.append(1.0 / (active_groups * total) if (total > 0.0 and c > 0.0) else 0.0)
+    return weights
+
+
+def maybe_assign_prompt_token_weights(
+    data: TensorDict,
+    loss_function=None,
+    dp_group=None,
+) -> bool:
+    """Attach per-sample ``prompt_token_weight`` to ``data`` when prompt-level loss aggregation is active."""
+    loss_agg_mode = tu.get_non_tensor_data(data=data, key="loss_agg_mode", default=None)
+    if loss_agg_mode is None and loss_function is not None and hasattr(loss_function, "keywords"):
+        cfg = loss_function.keywords.get("config", None)
+        loss_agg_mode = getattr(cfg, "loss_agg_mode", None)
+    if loss_agg_mode not in PROMPT_LEVEL_LOSS_AGG_MODES:
+        return False
+    if "uid" not in data.keys() or "loss_mask" not in data.keys():
+        return False
+
+    raw_uids = data["uid"]
+    uids = raw_uids.tolist() if hasattr(raw_uids, "tolist") else list(raw_uids)
+    loss_mask = data["loss_mask"]
+    if loss_mask.is_nested:
+        token_counts = [float(m.sum().item()) for m in loss_mask.unbind()]
+    else:
+        token_counts = loss_mask.sum(dim=-1).detach().float().cpu().tolist()
+
+    weights = compute_prompt_token_weights(uids, token_counts, dp_group=dp_group)
+    tensor_kwargs: dict[str, Any] = {"dtype": torch.float32}
+    if data.device is not None:
+        tensor_kwargs["device"] = data.device
+    data["prompt_token_weight"] = torch.tensor(weights, **tensor_kwargs)
+    return True
 
 
 def pad_packed_inputs(

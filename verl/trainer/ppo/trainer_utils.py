@@ -143,6 +143,7 @@ def compute_advantage(
     num_repeat: int = 1,
     norm_adv_by_std_in_grpo: bool = True,
     config: Optional[AlgoConfig] = None,
+    global_steps: int = 0,
 ) -> DataProto:
     """Compute advantage estimates for policy optimization.
 
@@ -186,6 +187,8 @@ def compute_advantage(
     elif adv_estimator == AdvantageEstimator.GRPO:
         # Initialize the mask for GRPO calculation
         grpo_calculation_mask = data.batch["response_mask"]
+        length_ctrl_metrics: dict[str, float] = {}
+        excluded_mask: list[bool] = []
 
         # Call compute_grpo_outcome_advantage with parameters matching its definition
         advantages, returns = core_algos.compute_grpo_outcome_advantage(
@@ -193,9 +196,22 @@ def compute_advantage(
             response_mask=grpo_calculation_mask,
             index=data.non_tensor_batch["uid"],
             norm_adv_by_std_in_grpo=norm_adv_by_std_in_grpo,
+            config=config,
+            non_tensor_batch=data.non_tensor_batch,
+            global_steps=global_steps,
+            metrics_out=length_ctrl_metrics,
+            excluded_mask_out=excluded_mask,
         )
         data.batch["advantages"] = advantages
         data.batch["returns"] = returns
+        if any(excluded_mask):
+            updated_mask = data.batch["response_mask"].clone()
+            excluded_t = torch.tensor(excluded_mask, device=updated_mask.device, dtype=torch.bool)
+            updated_mask[excluded_t] = 0
+            data.batch["response_mask"] = updated_mask
+            data.meta_info["length_ctrl_excluded_mask"] = excluded_mask
+        if length_ctrl_metrics:
+            data.meta_info["length_ctrl_metrics"] = length_ctrl_metrics
     else:
         # handle all other adv estimator type other than GAE and GRPO
         adv_estimator_fn = core_algos.get_adv_estimator_fn(adv_estimator)
