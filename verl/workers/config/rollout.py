@@ -79,6 +79,11 @@ class AgentLoopConfig(BaseConfig):
     # Fully qualified class name for custom AgentLoopManager (e.g., "mypackage.module.MyManager").
     # Security: This class will be dynamically imported via importlib. Only use trusted class paths.
     agent_loop_manager_class: Optional[str] = None
+    # Storage dtype for floating-point pixel tensors (`pixel_values`, `pixel_values_videos`)
+    # placed into TransferQueue. Defaults to `"bfloat16"` to halve TransferQueue IPC/Shmem
+    # footprint while matching bf16 vision encoders; set to `"float32"` or `null`/`"keep"`
+    # (or env `VERL_TQ_PIXEL_VALUES_DTYPE`) to retain the processor's original dtype.
+    tq_pixel_values_dtype: Optional[str] = "bfloat16"
 
 
 @dataclass

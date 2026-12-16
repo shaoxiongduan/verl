@@ -279,6 +279,11 @@ agent:
   #   max_terms: 6
   agent_loop_config_path: null
 
+  # Storage dtype for floating-point `pixel_values` / `pixel_values_videos` written to TransferQueue.
+  # Supported: "bfloat16" (default, 50% memory/IPC savings), "float16", "float32", or null/"keep"
+  # to leave processor output untouched. Can also be overridden via VERL_TQ_PIXEL_VALUES_DTYPE.
+  tq_pixel_values_dtype: bfloat16
+
   # custom async server configs
   custom_async_server:
 

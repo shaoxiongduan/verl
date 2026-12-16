@@ -38,6 +38,101 @@ from verl.utils.tensor.tensordict_utils import list_of_dict_to_tensordict
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
+TQ_PIXEL_VALUES_DTYPE_ENV = "VERL_TQ_PIXEL_VALUES_DTYPE"
+_TQ_PIXEL_VALUES_DEFAULT_DTYPE = "bfloat16"
+_TQ_PIXEL_VALUES_KEYS = ("pixel_values", "pixel_values_videos")
+_TQ_PIXEL_VALUES_DTYPE_ALIASES: dict[str, torch.dtype | None] = {
+    "bf16": torch.bfloat16,
+    "bfloat16": torch.bfloat16,
+    "fp16": torch.float16,
+    "float16": torch.float16,
+    "fp32": torch.float32,
+    "float32": torch.float32,
+    "none": None,
+    "null": None,
+    "keep": None,
+    "original": None,
+}
+
+
+def parse_tq_pixel_values_dtype(dtype_spec: str | torch.dtype | None) -> torch.dtype | None:
+    """Parse a TransferQueue pixel_values storage dtype specification.
+
+    Returns a ``torch.dtype`` to cast floating-point pixel tensors to before TransferQueue
+    storage, or ``None`` to keep the processor output dtype unchanged.
+    """
+    if dtype_spec is None:
+        return None
+    if isinstance(dtype_spec, torch.dtype):
+        if not dtype_spec.is_floating_point:
+            raise ValueError(f"TransferQueue pixel_values dtype must be floating-point, got {dtype_spec}")
+        return dtype_spec
+    if not isinstance(dtype_spec, str):
+        raise ValueError(f"Unsupported tq_pixel_values_dtype type: {type(dtype_spec).__name__}")
+    key = dtype_spec.strip().lower()
+    if key.startswith("torch."):
+        key = key.removeprefix("torch.")
+    if key not in _TQ_PIXEL_VALUES_DTYPE_ALIASES:
+        supported = ", ".join(sorted(_TQ_PIXEL_VALUES_DTYPE_ALIASES))
+        raise ValueError(f"Unsupported tq_pixel_values_dtype={dtype_spec!r}; expected one of: {supported}")
+    return _TQ_PIXEL_VALUES_DTYPE_ALIASES[key]
+
+
+def resolve_tq_pixel_values_dtype(
+    rollout_config: Any = None,
+    *,
+    env_var: str = TQ_PIXEL_VALUES_DTYPE_ENV,
+) -> torch.dtype | None:
+    """Resolve the TransferQueue pixel_values storage dtype from env override or rollout config.
+
+    Precedence:
+      1. ``VERL_TQ_PIXEL_VALUES_DTYPE`` environment variable (when set and non-empty).
+      2. ``rollout_config.agent.tq_pixel_values_dtype`` (when present on the config).
+      3. Default ``"bfloat16"``.
+    """
+    env_val = os.getenv(env_var)
+    if env_val is not None and env_val.strip() != "":
+        return parse_tq_pixel_values_dtype(env_val)
+
+    agent_cfg = None
+    if rollout_config is not None:
+        agent_cfg = rollout_config.get("agent", None) if isinstance(rollout_config, dict) else getattr(
+            rollout_config, "agent", None
+        )
+    if agent_cfg is not None:
+        has_field = (
+            "tq_pixel_values_dtype" in agent_cfg
+            if hasattr(agent_cfg, "__contains__")
+            else hasattr(agent_cfg, "tq_pixel_values_dtype")
+        )
+        if has_field:
+            cfg_val = agent_cfg["tq_pixel_values_dtype"] if hasattr(agent_cfg, "__getitem__") else getattr(
+                agent_cfg, "tq_pixel_values_dtype"
+            )
+            return parse_tq_pixel_values_dtype(cfg_val)
+
+    return parse_tq_pixel_values_dtype(_TQ_PIXEL_VALUES_DEFAULT_DTYPE)
+
+
+def cast_multi_modal_pixel_values(
+    multi_modal_inputs: dict[str, Any],
+    target_dtype: torch.dtype | None,
+) -> dict[str, Any]:
+    """Cast floating-point ``pixel_values`` / ``pixel_values_videos`` tensors to ``target_dtype``.
+
+    Non-pixel keys (e.g. ``image_grid_thw``, ``video_grid_thw``, ``images_seqlens``) and
+    non-floating-point tensors are left untouched.
+    """
+    if not multi_modal_inputs or target_dtype is None:
+        return multi_modal_inputs
+
+    result = dict(multi_modal_inputs)
+    for key in _TQ_PIXEL_VALUES_KEYS:
+        val = result.get(key)
+        if isinstance(val, torch.Tensor) and val.is_floating_point() and val.dtype != target_dtype:
+            result[key] = val.to(dtype=target_dtype)
+    return result
+
 
 def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
     # Greedy REMAX baselines are used for their rewards, not score-centering training heads.
@@ -230,6 +325,13 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
                 output.reward_score = final_output.reward_score
                 output.extra_fields["reward_extra_info"] = final_output.extra_fields["reward_extra_info"]
 
+        # Resolve TransferQueue pixel_values storage dtype once per postprocess call.
+        rollout_cfg = getattr(self, "rollout_config", None)
+        if rollout_cfg is None:
+            actor_rollout_ref = getattr(getattr(self, "config", None), "actor_rollout_ref", None)
+            rollout_cfg = getattr(actor_rollout_ref, "rollout", None)
+        pixel_values_dtype = resolve_tq_pixel_values_dtype(rollout_cfg)
+
         # NOTE: agent loop may has multiple outputs, put each output into TransferQueue.
         keys, fields, tags = [], [], []
         for i, output in enumerate(outputs):
@@ -241,6 +343,7 @@ class AgentLoopWorkerTQ(AgentLoopWorker):
             position_ids = self._compute_position_ids(
                 input_ids.unsqueeze(0), attention_mask.unsqueeze(0), multi_modal_inputs
             ).squeeze(0)
+            multi_modal_inputs = cast_multi_modal_pixel_values(multi_modal_inputs, pixel_values_dtype)
 
             keys.append(tq_schema.trajectory_key(uid, session_id, i))
             field = output.as_dict()
