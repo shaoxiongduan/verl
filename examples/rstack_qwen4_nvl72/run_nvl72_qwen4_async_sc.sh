@@ -25,7 +25,8 @@ BASE="/home/hal-shared/yuxuan-afd/shared/code/hal-shao"
 RUNS="/home/hal-shared/yuxuan-afd/shared/runs/hal-shao"
 VENV="$BASE/envs/qwen4-rl"
 PY="$VENV/bin/python"
-VERL_SRC="${VERL_SRC:-$BASE/verl_v10_dev}"
+SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+VERL_SRC="${VERL_SRC:-$(cd "$SCRIPT_DIR/../.." && pwd)}"
 VEOMNI_SRC="$BASE/VeOmni"
 R="${R:-$BASE/rstack_v6_dev}"
 ROBOUNIVERSE_SRC="${ROBOUNIVERSE_SRC:-$BASE/robouniverse-mujoco}"
@@ -34,6 +35,8 @@ MODEL="${MODEL:-/home/hal-shared/yuxuan-afd/shared/models/hf/hub/models--Qwen--Q
 TAG="${TAG:-async_sc_qwen4_nvl72}"
 OUT="${OUT:-$RUNS/$TAG}"
 DATA_DIR="${DATA_DIR:-$RUNS/datasets/libero90_v3_balanced_24}"
+TRAIN_FILES="${TRAIN_FILES:-$DATA_DIR/train.parquet}"
+VAL_FILES="${VAL_FILES:-$DATA_DIR/val.parquet}"
 RSTACK_RUNS="${RSTACK_RUNS:-/var/tmp/hal-shao-rstack-runs/$TAG}"
 HF_MODULES_CACHE="${HF_MODULES_CACHE:-/var/tmp/hal-shao-hf-modules}"
 
@@ -61,7 +64,13 @@ WATERMARK_BATCHES="${WATERMARK_BATCHES:-2}"
 MAX_OUTSTANDING_BATCHES="${MAX_OUTSTANDING_BATCHES:-4}"
 TOPK_LOG_PROBS="${TOPK_LOG_PROBS:-32}"
 FILTER_GROUPS="${FILTER_GROUPS:-True}"
-FILTER_GROUPS_METRIC="${FILTER_GROUPS_METRIC:-reward}"
+FILTER_GROUPS_METRIC="${FILTER_GROUPS_METRIC:-raw_reward}"
+SAVE_CONTENTS="${SAVE_CONTENTS:-[model,optimizer,extra]}"
+LOAD_CONTENTS="${LOAD_CONTENTS:-[model,optimizer,extra]}"
+TQ_PIXEL_VALUES_DTYPE="${TQ_PIXEL_VALUES_DTYPE:-}"
+VEOMNI_RECOMPUTE_LAYERS="${VEOMNI_RECOMPUTE_LAYERS:-}"
+SKIP_PARQUET_PATH_CHECK="${SKIP_PARQUET_PATH_CHECK:-0}"
+CHECK_PARQUET_ONLY="${CHECK_PARQUET_ONLY:-0}"
 
 # Offload & precision knobs
 # - Dedicated trainer GPUs: param_offload=False, optimizer_offload=True (SwapAdamW),
@@ -156,7 +165,7 @@ MAX_NUM_SEQS="${MAX_NUM_SEQS:-64}"
 WORKERS="${WORKERS:-4}"
 
 export RAY_ADDRESS="${RAY_ADDRESS:-}"
-if [ "$DRY_RUN_HYDRA" != "1" ] && [ -z "$RAY_ADDRESS" ]; then
+if [ "$DRY_RUN_HYDRA" != "1" ] && [ "$CHECK_PARQUET_ONLY" != "1" ] && [ -z "$RAY_ADDRESS" ]; then
   echo "RAY_ADDRESS must be set" >&2
   exit 1
 fi
@@ -207,8 +216,22 @@ export RAY_AUTH_MODE=disabled
 export RAY_USE_UVLOOP=0
 export PYTHONUNBUFFERED=1
 
-# Never leak partial GC recompute layers into async training (Full GC only!)
-unset VEOMNI_RECOMPUTE_LAYERS || true
+# Keep VEOMNI_RECOMPUTE_LAYERS unset by default (Full GC); forward to Ray workers when explicitly set.
+VEOMNI_RECOMPUTE_ARGS=()
+if [ -n "${VEOMNI_RECOMPUTE_LAYERS:-}" ]; then
+  export VEOMNI_RECOMPUTE_LAYERS
+  VEOMNI_RECOMPUTE_ARGS=(
+    "+ray_kwargs.ray_init.runtime_env.env_vars.VEOMNI_RECOMPUTE_LAYERS=$VEOMNI_RECOMPUTE_LAYERS"
+  )
+fi
+
+TQ_PIXEL_VALUES_ARGS=()
+if [ -n "${TQ_PIXEL_VALUES_DTYPE:-}" ]; then
+  TQ_PIXEL_VALUES_ARGS=(
+    "actor_rollout_ref.rollout.agent.tq_pixel_values_dtype=$TQ_PIXEL_VALUES_DTYPE"
+    "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_TQ_PIXEL_VALUES_DTYPE=$TQ_PIXEL_VALUES_DTYPE"
+  )
+fi
 
 mkdir -p "$OUT/ckpt" "$OUT/tensorboard" "$RSTACK_RUNS" "$HF_MODULES_CACHE" "$TRITON_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"
 cd "$R"
@@ -343,8 +366,8 @@ HYDRA_ARGS=(
   algorithm.rollout_correction.rollout_is="$ROLLOUT_IS"
   algorithm.rollout_correction.rollout_is_threshold="$ROLLOUT_IS_THRESHOLD"
   algorithm.rollout_correction.score_centering=True
-  data.train_files="$DATA_DIR/train.parquet"
-  data.val_files="$DATA_DIR/val.parquet"
+  data.train_files="$TRAIN_FILES"
+  data.val_files="$VAL_FILES"
   "${CUSTOM_DATASET_ARGS[@]}"
   data.shuffle="$DATA_SHUFFLE"
   data.train_batch_size="$BATCH"
@@ -411,7 +434,8 @@ HYDRA_ARGS=(
   actor_rollout_ref.actor.ppo_mini_batch_size="$MINI_BATCH"
   actor_rollout_ref.actor.use_dynamic_bsz=True
   actor_rollout_ref.actor.ppo_max_token_len_per_gpu="$TOK_PER_GPU"
-  'actor_rollout_ref.actor.checkpoint.save_contents=[model,extra]'
+  "actor_rollout_ref.actor.checkpoint.save_contents=$SAVE_CONTENTS"
+  "actor_rollout_ref.actor.checkpoint.load_contents=$LOAD_CONTENTS"
   "${REF_KL_ARGS[@]}"
   actor_rollout_ref.rollout.name=vllm
   actor_rollout_ref.rollout.mode=async
@@ -452,6 +476,7 @@ HYDRA_ARGS=(
   actor_rollout_ref.rollout.agent.default_agent_loop=rstack
   actor_rollout_ref.rollout.agent.num_workers="$WORKERS"
   actor_rollout_ref.rollout.agent.agent_loop_config_path="$R/examples/verl/agent_loops.yaml"
+  "${TQ_PIXEL_VALUES_ARGS[@]}"
   transfer_queue.backend.SimpleStorage.num_data_storage_units="$TQ_STORAGE_UNITS"
   "+ray_kwargs.ray_init.runtime_env.env_vars.CC=/usr/bin/gcc"
   "+ray_kwargs.ray_init.runtime_env.env_vars.CXX=/usr/bin/g++"
@@ -479,6 +504,7 @@ HYDRA_ARGS=(
   "+ray_kwargs.ray_init.runtime_env.env_vars.TOKENIZERS_PARALLELISM='false'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
   "+ray_kwargs.ray_init.runtime_env.env_vars.VEOMNI_COMPILE_HYPER_CONN='$VEOMNI_COMPILE_HYPER_CONN'"
+  "${VEOMNI_RECOMPUTE_ARGS[@]}"
   "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH=$OUT/metrics.jsonl"
   "+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_MODE=$WANDB_MODE"
   ${WANDB_API_KEY:+"+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_API_KEY=$WANDB_API_KEY"}
@@ -508,6 +534,123 @@ HYDRA_ARGS=(
 
 if [ "$DRY_RUN_HYDRA" = "1" ]; then
   printf '%s\n' "${HYDRA_ARGS[@]}"
+  exit 0
+fi
+
+R_GIT_SHA="$(git -C "$R" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+RU_GIT_SHA="$(git -C "$ROBOUNIVERSE_SRC" rev-parse --short HEAD 2>/dev/null || echo unknown)"
+echo "[startup-check] R=$R (git=$R_GIT_SHA) | ROBOUNIVERSE_SRC=$ROBOUNIVERSE_SRC (git=$RU_GIT_SHA)"
+
+if [ "$SKIP_PARQUET_PATH_CHECK" != "1" ]; then
+  "$PY" - "$R" "$ROBOUNIVERSE_SRC" "$TRAIN_FILES" "$VAL_FILES" <<'PYEOF'
+import json
+import os
+import sys
+
+import pyarrow.parquet as pq
+
+r_root = os.path.realpath(sys.argv[1])
+ru_root = os.path.realpath(sys.argv[2])
+raw_specs = [sys.argv[3], sys.argv[4]]
+
+
+def parse_file_list(spec: str) -> list[str]:
+    s = spec.strip()
+    if not s:
+        return []
+    if s.startswith("[") and s.endswith("]"):
+        s = s[1:-1]
+    return [item.strip().strip("'\"") for item in s.split(",") if item.strip().strip("'\"")]
+
+
+def is_under(path_str: str, root: str) -> bool:
+    rp = os.path.realpath(path_str)
+    return rp == root or rp.startswith(root + os.sep)
+
+
+def unwrap_mapping(val):
+    if isinstance(val, str):
+        try:
+            parsed = json.loads(val)
+            return parsed if isinstance(parsed, dict) else {}
+        except Exception:
+            return {}
+    return val if isinstance(val, dict) else {}
+
+
+def inspect_parquet(path: str) -> list[str]:
+    if not os.path.exists(path):
+        return [f"Missing parquet file: {path}"]
+    pf = pq.ParquetFile(path)
+    names = set(pf.schema_arrow.names)
+    payload_cols = [c for c in ("extra_info", "env_kwargs", "rstack") if c in names]
+    if not payload_cols:
+        return []
+    read_cols = (["data_source"] if "data_source" in names else []) + payload_cols
+    tbl = pq.read_table(path, columns=read_cols)
+    ds_list = tbl["data_source"].to_pylist() if "data_source" in names else [None] * len(tbl)
+    payload_lists = {c: tbl[c].to_pylist() for c in payload_cols}
+
+    errors: list[str] = []
+    seen_mismatches: set[tuple[str, str, str]] = set()
+    seen_groups: set[str] = set()
+    for idx in range(len(tbl)):
+        ds = str(ds_list[idx] or "")
+        for col in payload_cols:
+            info = unwrap_mapping(payload_lists[col][idx])
+            if not info:
+                continue
+            ep = unwrap_mapping(info.get("episode"))
+            group = ds or str(ep.get("task") or "").split("/", 1)[0].split("__", 1)[0] or "default"
+            env = unwrap_mapping(info.get("env"))
+            env_args = unwrap_mapping(env.get("args"))
+            cwd = env_args.get("cwd") or info.get("cwd")
+            sb = unwrap_mapping(info.get("sandbox"))
+            prompt_path = sb.get("prompt")
+
+            if isinstance(cwd, str) and cwd.strip():
+                if not (is_under(cwd, r_root) or is_under(cwd, ru_root)):
+                    key = ("env.args.cwd", group, cwd)
+                    if key not in seen_mismatches:
+                        seen_mismatches.add(key)
+                        errors.append(
+                            f"{path} (row={idx}, group={group}): env.args.cwd={cwd!r} "
+                            f"does not match R={r_root!r} or ROBOUNIVERSE_SRC={ru_root!r}"
+                        )
+            if isinstance(prompt_path, str) and prompt_path.strip() and os.path.isabs(prompt_path):
+                if not (is_under(prompt_path, r_root) or is_under(prompt_path, ru_root)):
+                    key = ("sandbox.prompt", group, prompt_path)
+                    if key not in seen_mismatches:
+                        seen_mismatches.add(key)
+                        errors.append(
+                            f"{path} (row={idx}, group={group}): sandbox.prompt={prompt_path!r} "
+                            f"does not match R={r_root!r} or ROBOUNIVERSE_SRC={ru_root!r}"
+                        )
+            seen_groups.add(group)
+    if not errors:
+        print(f"[startup-check] Verified {path} ({len(tbl)} rows, {len(seen_groups)} groups) OK")
+    return errors
+
+
+all_errors: list[str] = []
+for spec in raw_specs:
+    for path in parse_file_list(spec):
+        all_errors.extend(inspect_parquet(path))
+
+if all_errors:
+    print("[startup-check] FATAL: Parquet checkout path mismatch detected!", file=sys.stderr)
+    for err in all_errors:
+        print(f"  - {err}", file=sys.stderr)
+    print(
+        "[startup-check] Rebuild parquets for the target R/ROBOUNIVERSE_SRC checkouts, "
+        "or set SKIP_PARQUET_PATH_CHECK=1 to bypass.",
+        file=sys.stderr,
+    )
+    sys.exit(1)
+PYEOF
+fi
+
+if [ "$CHECK_PARQUET_ONLY" = "1" ]; then
   exit 0
 fi
 

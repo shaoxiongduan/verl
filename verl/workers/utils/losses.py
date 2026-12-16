@@ -144,6 +144,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         value=old_logprobs_mismatch * config.global_batch_info["dp_size"], aggregation=AggregationType.SUM
     )
     if sc_outputs:
+        global_tokens = config.global_batch_info["batch_num_tokens"]
         for key in (
             "sc_sampler_head_mass",
             "sc_train_head_mass",
@@ -153,10 +154,10 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
         ):
             if key not in sc_outputs:
                 continue
-            if key in ("sc_support_aligned", "sc_sampler_tail_mass", "sc_support_unknown"):
+            if global_tokens is not None:
                 # Sum globally normalized token contributions across microbatches; the
-                # worker's DP mean then yields a token-weighted fraction, even for uneven rows.
-                global_tokens = config.global_batch_info["batch_num_tokens"]
+                # worker's DP mean then yields a token-weighted fraction, even for uneven
+                # or all-zero (excluded cut-pass) microbatches.
                 value = agg_loss(
                     sc_outputs[key],
                     response_mask,
@@ -164,7 +165,7 @@ def ppo_loss(config: ActorConfig, model_output, data: TensorDict, dp_group=None)
                     dp_size=config.global_batch_info["dp_size"],
                     batch_num_tokens=global_tokens,
                 )
-                aggregation = AggregationType.SUM if global_tokens is not None else AggregationType.MEAN
+                aggregation = AggregationType.SUM
             else:
                 value = masked_mean(sc_outputs[key], response_mask)
                 aggregation = AggregationType.MEAN

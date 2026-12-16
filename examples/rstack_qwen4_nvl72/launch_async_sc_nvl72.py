@@ -87,6 +87,124 @@ def _prep_node_env():
     return env
 
 
+def _build_train_env(
+    base_env: dict,
+    cfg: dict,
+    *,
+    ray_address: str | None = None,
+    dry_run: bool = False,
+) -> dict:
+    """Build the environment dictionary passed to `run_nvl72_qwen4_async_sc.sh`.
+
+    Shared by both live `run_head_node` and `--dry-run-hydra` so dry-run output
+    mirrors live training flags identically.
+    """
+    tag = cfg["tag"]
+    out_dir = f"{RUNS}/{tag}"
+    train_env = {
+        **base_env,
+        "TAG": tag,
+        "OUT": out_dir,
+        "DATA_DIR": cfg["data_dir"],
+        "VERL_SRC": str(cfg["verl_src"]),
+        "R": str(cfg["rstack_src"]),
+        "RSTACK_RUNS": f"/var/tmp/hal-shao-rstack-runs/{tag}",
+        "HF_MODULES_CACHE": "/var/tmp/hal-shao-hf-modules",
+        "TRAINER_NNODES": str(cfg["trainer_nnodes"]),
+        "TRAINER_NGPUS": str(cfg["trainer_ngpus"]),
+        "ROLLOUT_NNODES": str(cfg["rollout_nnodes"]),
+        "ROLLOUT_NGPUS": str(cfg["rollout_ngpus"]),
+        "TP": str(cfg["tp"]),
+        "EP": str(cfg["ep"]),
+        "SP": str(cfg["sp"]),
+        "PLE_SIZE": str(cfg["ple"]),
+        "BATCH": str(cfg["batch"]),
+        "MINI_BATCH": str(cfg["mini_batch"] if cfg.get("mini_batch") else (cfg["batch"] // cfg["param_sync_step"])),
+        "LR": str(cfg["lr"]),
+        "LR_SCHEDULER": str(cfg["lr_scheduler"]),
+        "LR_MIN": str(cfg["lr_min"]),
+        "LR_WARMUP": str(cfg["lr_warmup"]),
+        "WEIGHT_DECAY": str(cfg["weight_decay"]),
+        "NORM_ADV_STD": str(cfg["norm_adv_std"]),
+        "ADV_NORM_MODE": str(cfg.get("adv_norm_mode") or ""),
+        "LOSS_AGG_MODE": str(cfg["loss_agg_mode"]),
+        "LOSS_TYPE": str(cfg["loss_type"]),
+        "CLIP_RATIO_LOW": str(cfg["clip_ratio_low"]),
+        "CLIP_RATIO_HIGH": str(cfg["clip_ratio_high"]),
+        "USE_KL_LOSS": str(cfg["use_kl_loss"]),
+        "KL_LOSS_COEF": str(cfg["kl_loss_coef"]),
+        "KL_LOSS_TYPE": str(cfg["kl_loss_type"]),
+        "FREEZE_VISION": str(cfg["freeze_vision"]),
+        "KV_CACHE_DTYPE": str(cfg["kv_cache_dtype"]),
+        "ROLLOUT_IS": str(cfg["rollout_is"]),
+        "ROLLOUT_IS_THRESHOLD": str(cfg["rollout_is_threshold"]),
+        "DATA_SHUFFLE": str(cfg["data_shuffle"]),
+        "VAL_N": str(cfg["val_n"]),
+        "VAL_TOP_P": str(cfg["val_top_p"]),
+        "RSTACK_RECORD_MODE": str(cfg["record_mode"]),
+        "N": str(cfg["n"]),
+        "STEPS": str(cfg["steps"]),
+        "SAVE_FREQ": str(cfg["save_freq"]),
+        "MAX_CKPTS": str(cfg["max_ckpts"]),
+        "TEST_FREQ": str(cfg["test_freq"]),
+        "VAL_BEFORE": "False",
+        "PROMPT_LEN": str(cfg["prompt_len"]),
+        "RESP_LEN": str(cfg["resp_len"]),
+        "UTIL": str(cfg["util"]),
+        "WORKERS": str(cfg["workers"]),
+        "FILTER_GROUPS": str(cfg["filter_groups"]),
+        "FILTER_GROUPS_METRIC": str(cfg["filter_groups_metric"]),
+        "EXCLUDE_CUT_PASSES": str(cfg["exclude_cut_passes"]),
+        "CUT_PASS_REWARD_THRESHOLD": str(cfg["cut_pass_reward_threshold"]),
+        "ENABLE_GROUP_REL_SHAPING": str(cfg["enable_group_rel_shaping"]),
+        "SR_GATE_THRESHOLD": str(cfg["sr_gate_threshold"]),
+        "GROUP_REL_MAX_PENALTY": str(cfg["group_rel_max_penalty"]),
+        "GROUP_REL_PERCENTILE": str(cfg["group_rel_percentile"]),
+        "GROUP_REL_SPREAD_FLOOR": str(cfg["group_rel_spread_floor"]),
+        "MIN_PASS_REWARD": str(cfg["min_pass_reward"]),
+        "TOGGLE_PERIOD_STEPS": str(cfg["toggle_period_steps"]),
+        "CUSTOM_SAMPLER_PATH": str(cfg.get("custom_sampler_path") or ""),
+        "CUSTOM_SAMPLER_NAME": str(cfg.get("custom_sampler_name") or ""),
+        "SAMPLER_DIFFICULTY_PROFILE": str(cfg.get("sampler_difficulty_profile") or ""),
+        "SAMPLER_CURRICULUM_CONFIG": str(cfg.get("sampler_curriculum_config") or ""),
+        "SAMPLER_SOURCE_PARQUETS": str(cfg.get("sampler_source_parquets") or ""),
+        "CUSTOM_DATASET_PATH": str(cfg.get("custom_dataset_path") or ""),
+        "CUSTOM_DATASET_NAME": str(cfg.get("custom_dataset_name") or ""),
+        "PARAM_OFFLOAD": str(cfg["param_offload"]),
+        "OPTIM_OFFLOAD": str(cfg["optim_offload"]),
+        "OPTIM_STATE_OFFLOAD": str(cfg["optim_state_offload"]),
+        "SWAP_MEM_FRAC": str(cfg["swap_mem_frac"]),
+        "ASYNC_ACT_OFFLOAD": str(cfg["async_act_offload"]),
+        "PARAM_SYNC_STEP": str(cfg["param_sync_step"]),
+        "MAX_OFF_POLICY_THRESHOLD": str(cfg["max_off_policy_threshold"]),
+        "MAX_OFF_POLICY_STRATEGY": str(cfg["max_off_policy_strategy"]),
+        "WATERMARK_BATCHES": str(cfg["watermark_batches"]),
+        "MAX_OUTSTANDING_BATCHES": str(cfg["max_outstanding_batches"]),
+        "TOPK_LOG_PROBS": str(cfg["topk_log_probs"]),
+        "BUCKET_MB": str(cfg["bucket_mb"]),
+        "TQ_STORAGE_UNITS": str(cfg["tq_storage_units"]),
+        "RSTACK_FLEET_MAX_USES": str(cfg["fleet_max_uses"]),
+        "VEOMNI_COMPILE_HYPER_CONN": str(cfg.get("veomni_compile_hyper_conn", "1")),
+        "SAVE_CONTENTS": str(cfg.get("save_contents", "[model,optimizer,extra]")),
+        "LOAD_CONTENTS": str(cfg.get("load_contents", "[model,optimizer,extra]")),
+    }
+    if dry_run:
+        train_env["DRY_RUN_HYDRA"] = "1"
+    if ray_address:
+        train_env["RAY_ADDRESS"] = ray_address
+    if cfg.get("robouniverse_src"):
+        train_env["ROBOUNIVERSE_SRC"] = str(cfg["robouniverse_src"])
+    if cfg.get("low_prec_rs") is not None:
+        train_env["LOW_PREC_RS"] = str(cfg["low_prec_rs"])
+    if cfg.get("loss_scale_factor"):
+        train_env["LOSS_SCALE_FACTOR"] = str(cfg["loss_scale_factor"])
+    if cfg.get("veomni_recompute_layers"):
+        train_env["VEOMNI_RECOMPUTE_LAYERS"] = str(cfg["veomni_recompute_layers"])
+    if cfg.get("tq_pixel_values_dtype"):
+        train_env["TQ_PIXEL_VALUES_DTYPE"] = str(cfg["tq_pixel_values_dtype"])
+    return train_env
+
+
 def _kill_pg(proc):
     if proc is None:
         return
@@ -205,96 +323,7 @@ def run_head_node(
             )
             with open(driver_log, "w") as dlf:
                 subprocess.run([py_bin, "-c", wait_py], env=wait_env, stdout=dlf, stderr=subprocess.STDOUT, check=True)
-                train_env = {
-                    **env,
-                    "RAY_ADDRESS": f"{head_ip}:{port}",
-                    "TAG": tag,
-                    "OUT": out_dir,
-                    "DATA_DIR": cfg["data_dir"],
-                    "VERL_SRC": str(cfg["verl_src"]),
-                    "R": str(cfg["rstack_src"]),
-                    "RSTACK_RUNS": f"/var/tmp/hal-shao-rstack-runs/{tag}",
-                    "HF_MODULES_CACHE": "/var/tmp/hal-shao-hf-modules",
-                    "TRAINER_NNODES": str(cfg["trainer_nnodes"]),
-                    "TRAINER_NGPUS": str(cfg["trainer_ngpus"]),
-                    "ROLLOUT_NNODES": str(cfg["rollout_nnodes"]),
-                    "ROLLOUT_NGPUS": str(cfg["rollout_ngpus"]),
-                    "TP": str(cfg["tp"]),
-                    "EP": str(cfg["ep"]),
-                    "SP": str(cfg["sp"]),
-                    "PLE_SIZE": str(cfg["ple"]),
-                    "BATCH": str(cfg["batch"]),
-                    "MINI_BATCH": str(cfg["mini_batch"] if cfg.get("mini_batch") else (cfg["batch"] // cfg["param_sync_step"])),
-                    "LR": str(cfg["lr"]),
-                    "LR_SCHEDULER": str(cfg["lr_scheduler"]),
-                    "LR_MIN": str(cfg["lr_min"]),
-                    "LR_WARMUP": str(cfg["lr_warmup"]),
-                    "WEIGHT_DECAY": str(cfg["weight_decay"]),
-                    "NORM_ADV_STD": str(cfg["norm_adv_std"]),
-                    "ADV_NORM_MODE": str(cfg.get("adv_norm_mode") or ""),
-                    "LOSS_AGG_MODE": str(cfg["loss_agg_mode"]),
-                    "LOSS_TYPE": str(cfg["loss_type"]),
-                    "CLIP_RATIO_LOW": str(cfg["clip_ratio_low"]),
-                    "CLIP_RATIO_HIGH": str(cfg["clip_ratio_high"]),
-                    "USE_KL_LOSS": str(cfg["use_kl_loss"]),
-                    "KL_LOSS_COEF": str(cfg["kl_loss_coef"]),
-                    "KL_LOSS_TYPE": str(cfg["kl_loss_type"]),
-                    "FREEZE_VISION": str(cfg["freeze_vision"]),
-                    "KV_CACHE_DTYPE": str(cfg["kv_cache_dtype"]),
-                    "ROLLOUT_IS": str(cfg["rollout_is"]),
-                    "ROLLOUT_IS_THRESHOLD": str(cfg["rollout_is_threshold"]),
-                    "DATA_SHUFFLE": str(cfg["data_shuffle"]),
-                    "VAL_N": str(cfg["val_n"]),
-                    "VAL_TOP_P": str(cfg["val_top_p"]),
-                    "RSTACK_RECORD_MODE": str(cfg["record_mode"]),
-                    "N": str(cfg["n"]),
-                    "STEPS": str(cfg["steps"]),
-                    "SAVE_FREQ": str(cfg["save_freq"]),
-                    "MAX_CKPTS": str(cfg["max_ckpts"]),
-                    "TEST_FREQ": str(cfg["test_freq"]),
-                    "VAL_BEFORE": "False",
-                    "PROMPT_LEN": str(cfg["prompt_len"]),
-                    "RESP_LEN": str(cfg["resp_len"]),
-                    "UTIL": str(cfg["util"]),
-                    "WORKERS": str(cfg["workers"]),
-                    "FILTER_GROUPS": str(cfg["filter_groups"]),
-                    "FILTER_GROUPS_METRIC": str(cfg["filter_groups_metric"]),
-                    "EXCLUDE_CUT_PASSES": str(cfg["exclude_cut_passes"]),
-                    "CUT_PASS_REWARD_THRESHOLD": str(cfg["cut_pass_reward_threshold"]),
-                    "ENABLE_GROUP_REL_SHAPING": str(cfg["enable_group_rel_shaping"]),
-                    "SR_GATE_THRESHOLD": str(cfg["sr_gate_threshold"]),
-                    "GROUP_REL_MAX_PENALTY": str(cfg["group_rel_max_penalty"]),
-                    "GROUP_REL_PERCENTILE": str(cfg["group_rel_percentile"]),
-                    "GROUP_REL_SPREAD_FLOOR": str(cfg["group_rel_spread_floor"]),
-                    "MIN_PASS_REWARD": str(cfg["min_pass_reward"]),
-                    "TOGGLE_PERIOD_STEPS": str(cfg["toggle_period_steps"]),
-                    "CUSTOM_SAMPLER_PATH": str(cfg.get("custom_sampler_path") or ""),
-                    "CUSTOM_SAMPLER_NAME": str(cfg.get("custom_sampler_name") or ""),
-                    "SAMPLER_DIFFICULTY_PROFILE": str(cfg.get("sampler_difficulty_profile") or ""),
-                    "SAMPLER_CURRICULUM_CONFIG": str(cfg.get("sampler_curriculum_config") or ""),
-                    "SAMPLER_SOURCE_PARQUETS": str(cfg.get("sampler_source_parquets") or ""),
-                    "CUSTOM_DATASET_PATH": str(cfg.get("custom_dataset_path") or ""),
-                    "CUSTOM_DATASET_NAME": str(cfg.get("custom_dataset_name") or ""),
-                    "PARAM_OFFLOAD": str(cfg["param_offload"]),
-                    "OPTIM_OFFLOAD": str(cfg["optim_offload"]),
-                    "OPTIM_STATE_OFFLOAD": str(cfg["optim_state_offload"]),
-                    "SWAP_MEM_FRAC": str(cfg["swap_mem_frac"]),
-                    "ASYNC_ACT_OFFLOAD": str(cfg["async_act_offload"]),
-                    "PARAM_SYNC_STEP": str(cfg["param_sync_step"]),
-                    "MAX_OFF_POLICY_THRESHOLD": str(cfg["max_off_policy_threshold"]),
-                    "MAX_OFF_POLICY_STRATEGY": str(cfg["max_off_policy_strategy"]),
-                    "WATERMARK_BATCHES": str(cfg["watermark_batches"]),
-                    "MAX_OUTSTANDING_BATCHES": str(cfg["max_outstanding_batches"]),
-                    "TOPK_LOG_PROBS": str(cfg["topk_log_probs"]),
-                    "BUCKET_MB": str(cfg["bucket_mb"]),
-                    "TQ_STORAGE_UNITS": str(cfg["tq_storage_units"]),
-                    "RSTACK_FLEET_MAX_USES": str(cfg["fleet_max_uses"]),
-                    "VEOMNI_COMPILE_HYPER_CONN": "1",
-                }
-                if cfg.get("low_prec_rs") is not None:
-                    train_env["LOW_PREC_RS"] = str(cfg["low_prec_rs"])
-                if cfg.get("loss_scale_factor"):
-                    train_env["LOSS_SCALE_FACTOR"] = str(cfg["loss_scale_factor"])
+                train_env = _build_train_env(env, cfg, ray_address=f"{head_ip}:{port}", dry_run=False)
                 run_sh = str(cfg["run_script"])
                 train_proc = subprocess.Popen(
                     ["bash", run_sh],
@@ -312,15 +341,23 @@ def run_head_node(
 
 
 def main():
+    this_file = Path(__file__).resolve()
+    default_verl_src = f"{BASE}/verl_v11_dev" if this_file.parent.name == "scripts" else str(this_file.parents[2])
+    default_run_script = (
+        f"{BASE}/verl_v11_dev/examples/rstack_qwen4_nvl72/run_nvl72_qwen4_async_sc.sh"
+        if this_file.parent.name == "scripts"
+        else str(this_file.with_name("run_nvl72_qwen4_async_sc.sh"))
+    )
     ap = argparse.ArgumentParser()
     ap.add_argument("--trainer-nodes", required=True, help="Comma-separated trainer node IPs (first is private Ray head)")
     ap.add_argument("--rollout-nodes", required=True, help="Comma-separated rollout node IPs (may equal trainer-nodes for 1-node 2T+2R)")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--curriculum", default="v3_balanced_24")
     ap.add_argument("--data-dir", default="", help="Explicit dataset directory override (takes precedence over --curriculum)")
-    ap.add_argument("--verl-src", default=f"{BASE}/verl_v10_dev")
+    ap.add_argument("--verl-src", default=default_verl_src)
     ap.add_argument("--rstack-src", default=f"{BASE}/rstack_v6_dev")
-    ap.add_argument("--run-script", default=str(Path(__file__).resolve().with_name("run_nvl72_qwen4_async_sc.sh")))
+    ap.add_argument("--robouniverse-src", default="", help="Optional ROBOUNIVERSE_SRC checkout override")
+    ap.add_argument("--run-script", default=default_run_script)
     ap.add_argument("--port", type=int, default=6440)
     ap.add_argument("--trainer-ngpus", type=int, default=2)
     ap.add_argument("--rollout-ngpus", type=int, default=2)
@@ -360,7 +397,7 @@ def main():
     ap.add_argument("--resp-len", type=int, default=124928)
     ap.add_argument("--util", type=float, default=0.80)
     ap.add_argument("--filter-groups", default="True")
-    ap.add_argument("--filter-groups-metric", default="reward")
+    ap.add_argument("--filter-groups-metric", default="raw_reward")
     ap.add_argument("--exclude-cut-passes", default="False")
     ap.add_argument("--cut-pass-reward-threshold", type=float, default=0.5)
     ap.add_argument("--enable-group-rel-shaping", default="False")
@@ -387,6 +424,11 @@ def main():
     ap.add_argument("--swap-mem-frac", type=float, default=0.35)
     ap.add_argument("--async-act-offload", default="False")
     ap.add_argument("--low-prec-rs", default=None)
+    ap.add_argument("--veomni-compile-hyper-conn", default="1", help="VEOMNI_COMPILE_HYPER_CONN (1|0)")
+    ap.add_argument("--veomni-recompute-layers", default="", help="Optional VEOMNI_RECOMPUTE_LAYERS (empty = Full GC)")
+    ap.add_argument("--tq-pixel-values-dtype", default="", help="Optional TransferQueue pixel_values dtype (e.g. bfloat16|float32|none)")
+    ap.add_argument("--save-contents", default="[model,optimizer,extra]", help="actor_rollout_ref.actor.checkpoint.save_contents")
+    ap.add_argument("--load-contents", default="[model,optimizer,extra]", help="actor_rollout_ref.actor.checkpoint.load_contents")
     ap.add_argument("--param-sync-step", type=int, default=1)
     ap.add_argument("--max-off-policy-threshold", type=int, default=5)
     ap.add_argument("--max-off-policy-strategy", default="drop")
@@ -425,6 +467,7 @@ def main():
         "data_dir": args.data_dir if args.data_dir else f"{RUNS}/datasets/libero90_{args.curriculum}",
         "verl_src": args.verl_src,
         "rstack_src": args.rstack_src,
+        "robouniverse_src": args.robouniverse_src,
         "run_script": args.run_script,
         "trainer_nnodes": len(trainer_ips),
         "trainer_ngpus": args.trainer_ngpus,
@@ -492,6 +535,11 @@ def main():
         "swap_mem_frac": args.swap_mem_frac,
         "async_act_offload": args.async_act_offload,
         "low_prec_rs": args.low_prec_rs,
+        "veomni_compile_hyper_conn": args.veomni_compile_hyper_conn,
+        "veomni_recompute_layers": args.veomni_recompute_layers,
+        "tq_pixel_values_dtype": args.tq_pixel_values_dtype,
+        "save_contents": args.save_contents,
+        "load_contents": args.load_contents,
         "param_sync_step": args.param_sync_step,
         "max_off_policy_threshold": args.max_off_policy_threshold,
         "max_off_policy_strategy": args.max_off_policy_strategy,
@@ -503,91 +551,7 @@ def main():
         "fleet_max_uses": args.fleet_max_uses,
     }
     if args.dry_run_hydra:
-        dry_env = {
-            **os.environ,
-            "DRY_RUN_HYDRA": "1",
-            "TAG": cfg["tag"],
-            "OUT": f"{RUNS}/{cfg['tag']}",
-            "DATA_DIR": cfg["data_dir"],
-            "VERL_SRC": str(cfg["verl_src"]),
-            "R": str(cfg["rstack_src"]),
-            "RSTACK_RUNS": f"/var/tmp/hal-shao-rstack-runs/{cfg['tag']}",
-            "HF_MODULES_CACHE": "/var/tmp/hal-shao-hf-modules",
-            "TRAINER_NNODES": str(cfg["trainer_nnodes"]),
-            "TRAINER_NGPUS": str(cfg["trainer_ngpus"]),
-            "ROLLOUT_NNODES": str(cfg["rollout_nnodes"]),
-            "ROLLOUT_NGPUS": str(cfg["rollout_ngpus"]),
-            "TP": str(cfg["tp"]),
-            "EP": str(cfg["ep"]),
-            "SP": str(cfg["sp"]),
-            "PLE_SIZE": str(cfg["ple"]),
-            "BATCH": str(cfg["batch"]),
-            "MINI_BATCH": str(cfg["mini_batch"] if cfg.get("mini_batch") else (cfg["batch"] // cfg["param_sync_step"])),
-            "LR": str(cfg["lr"]),
-            "LR_SCHEDULER": str(cfg["lr_scheduler"]),
-            "LR_MIN": str(cfg["lr_min"]),
-            "LR_WARMUP": str(cfg["lr_warmup"]),
-            "WEIGHT_DECAY": str(cfg["weight_decay"]),
-            "NORM_ADV_STD": str(cfg["norm_adv_std"]),
-            "ADV_NORM_MODE": str(cfg.get("adv_norm_mode") or ""),
-            "LOSS_AGG_MODE": str(cfg["loss_agg_mode"]),
-            "LOSS_TYPE": str(cfg["loss_type"]),
-            "CLIP_RATIO_LOW": str(cfg["clip_ratio_low"]),
-            "CLIP_RATIO_HIGH": str(cfg["clip_ratio_high"]),
-            "USE_KL_LOSS": str(cfg["use_kl_loss"]),
-            "KL_LOSS_COEF": str(cfg["kl_loss_coef"]),
-            "KL_LOSS_TYPE": str(cfg["kl_loss_type"]),
-            "FREEZE_VISION": str(cfg["freeze_vision"]),
-            "KV_CACHE_DTYPE": str(cfg["kv_cache_dtype"]),
-            "ROLLOUT_IS": str(cfg["rollout_is"]),
-            "ROLLOUT_IS_THRESHOLD": str(cfg["rollout_is_threshold"]),
-            "DATA_SHUFFLE": str(cfg["data_shuffle"]),
-            "VAL_N": str(cfg["val_n"]),
-            "VAL_TOP_P": str(cfg["val_top_p"]),
-            "RSTACK_RECORD_MODE": str(cfg["record_mode"]),
-            "N": str(cfg["n"]),
-            "STEPS": str(cfg["steps"]),
-            "SAVE_FREQ": str(cfg["save_freq"]),
-            "MAX_CKPTS": str(cfg["max_ckpts"]),
-            "TEST_FREQ": str(cfg["test_freq"]),
-            "VAL_BEFORE": "False",
-            "PROMPT_LEN": str(cfg["prompt_len"]),
-            "RESP_LEN": str(cfg["resp_len"]),
-            "UTIL": str(cfg["util"]),
-            "WORKERS": str(cfg["workers"]),
-            "FILTER_GROUPS": str(cfg["filter_groups"]),
-            "FILTER_GROUPS_METRIC": str(cfg["filter_groups_metric"]),
-            "EXCLUDE_CUT_PASSES": str(cfg["exclude_cut_passes"]),
-            "CUT_PASS_REWARD_THRESHOLD": str(cfg["cut_pass_reward_threshold"]),
-            "ENABLE_GROUP_REL_SHAPING": str(cfg["enable_group_rel_shaping"]),
-            "SR_GATE_THRESHOLD": str(cfg["sr_gate_threshold"]),
-            "GROUP_REL_MAX_PENALTY": str(cfg["group_rel_max_penalty"]),
-            "GROUP_REL_PERCENTILE": str(cfg["group_rel_percentile"]),
-            "GROUP_REL_SPREAD_FLOOR": str(cfg["group_rel_spread_floor"]),
-            "MIN_PASS_REWARD": str(cfg["min_pass_reward"]),
-            "TOGGLE_PERIOD_STEPS": str(cfg["toggle_period_steps"]),
-            "CUSTOM_SAMPLER_PATH": str(cfg.get("custom_sampler_path") or ""),
-            "CUSTOM_SAMPLER_NAME": str(cfg.get("custom_sampler_name") or ""),
-            "SAMPLER_DIFFICULTY_PROFILE": str(cfg.get("sampler_difficulty_profile") or ""),
-            "SAMPLER_CURRICULUM_CONFIG": str(cfg.get("sampler_curriculum_config") or ""),
-            "SAMPLER_SOURCE_PARQUETS": str(cfg.get("sampler_source_parquets") or ""),
-            "CUSTOM_DATASET_PATH": str(cfg.get("custom_dataset_path") or ""),
-            "CUSTOM_DATASET_NAME": str(cfg.get("custom_dataset_name") or ""),
-            "PARAM_OFFLOAD": str(cfg["param_offload"]),
-            "OPTIM_OFFLOAD": str(cfg["optim_offload"]),
-            "OPTIM_STATE_OFFLOAD": str(cfg["optim_state_offload"]),
-            "SWAP_MEM_FRAC": str(cfg["swap_mem_frac"]),
-            "ASYNC_ACT_OFFLOAD": str(cfg["async_act_offload"]),
-            "PARAM_SYNC_STEP": str(cfg["param_sync_step"]),
-            "MAX_OFF_POLICY_THRESHOLD": str(cfg["max_off_policy_threshold"]),
-            "MAX_OFF_POLICY_STRATEGY": str(cfg["max_off_policy_strategy"]),
-            "WATERMARK_BATCHES": str(cfg["watermark_batches"]),
-            "MAX_OUTSTANDING_BATCHES": str(cfg["max_outstanding_batches"]),
-            "TOPK_LOG_PROBS": str(cfg["topk_log_probs"]),
-            "BUCKET_MB": str(cfg["bucket_mb"]),
-            "TQ_STORAGE_UNITS": str(cfg["tq_storage_units"]),
-            "RSTACK_FLEET_MAX_USES": str(cfg["fleet_max_uses"]),
-        }
+        dry_env = _build_train_env(os.environ, cfg, dry_run=True)
         res = subprocess.run(["bash", cfg["run_script"]], env=dry_env, check=True)
         return res.returncode
 

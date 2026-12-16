@@ -91,6 +91,11 @@ class MetricsAggregator:
                 return agg_type
 
         metric_lower = metric_name.lower()
+        if metric_lower.startswith("curriculum/"):
+            # Curriculum gauges and cumulative totals (promotions_total, retirements_total,
+            # total_observed_groups, n_active_frontier, etc.) are point-in-time snapshots
+            # emitted per mini-batch; summing across parameter_sync_step would double them.
+            return "last"
         if metric_lower.endswith("/lr") or metric_lower.endswith("_lr") or metric_lower == "lr":
             return "last"
         if "timing_s/" in metric_lower or "timing_per_token_ms/" in metric_lower:

@@ -116,6 +116,24 @@ def _build_ops_implementation_config(engine_config: VeOmniEngineConfig) -> OpsIm
     return OpsImplementationConfig(**kwargs)
 
 
+def _veomni_basic_module_sort_key(name: str) -> tuple[int, str]:
+    """Deterministic priority key for VeOmni FSDP/recompute basic_modules.
+
+    VeOmni's ``recompute_utils.discover_block_stack`` treats ``basic_modules`` order as an
+    explicit priority list (``-declared``). Placing text/LLM decoder block classes ahead of
+    vision/audio blocks and scoped embedding targets ensures partial activation checkpointing
+    always binds to the language model stack regardless of ``PYTHONHASHSEED``.
+    """
+    if "." in name:
+        return (3, name)
+    lower = name.lower()
+    if any(tok in lower for tok in ("vision", "visual", "audio")):
+        return (2, name)
+    if "decoder" in lower:
+        return (0, name)
+    return (1, name)
+
+
 def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optional[Sequence[str]]) -> list[str]:
     """Build VeOmni FSDP2 wrap targets, adding untied input/output embeddings.
 
@@ -129,7 +147,7 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
     config = getattr(module, "config", None)
     text_config = getattr(config, "text_config", None)
     if getattr(config, "tie_word_embeddings", False) or getattr(text_config, "tie_word_embeddings", False):
-        return list(basic_modules)
+        return sorted(basic_modules, key=_veomni_basic_module_sort_key)
 
     get_input_embeddings = getattr(module, "get_input_embeddings", None)
     input_emb = get_input_embeddings() if callable(get_input_embeddings) else None
@@ -144,7 +162,7 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
         and getattr(input_emb, "weight", None) is not None
         and getattr(input_emb, "weight", None) is getattr(output_emb, "weight", None)
     ):
-        return list(basic_modules)
+        return sorted(basic_modules, key=_veomni_basic_module_sort_key)
 
     param_owner_counts: dict[int, int] = {}
     module_to_fqn: dict[int, str] = {}
@@ -166,7 +184,7 @@ def _get_veomni_fsdp_basic_modules(module: nn.Module, extra_basic_modules: Optio
             continue
         basic_modules.add(f"{fqn}.{type(cand).__name__}")
 
-    return list(basic_modules)
+    return sorted(basic_modules, key=_veomni_basic_module_sort_key)
 
 
 def _check_kv_round_is_applied(engine_config: VeOmniEngineConfig, module: nn.Module) -> None:
@@ -615,6 +633,7 @@ class VeOmniEngine(FSDPEngine):
             Any: The output of the forward pass, which can be used for loss computation or other purposes.
         """
         tu.assign_non_tensor(data, sp_size=parallel_state.get_parallel_state().ulysses_size)
+        return_model_output = tu.get_non_tensor_data(data=data, key="return_model_output", default=False)
 
         # compute num_tokens in global batch for loss normalization
         batch_num_tokens = data["loss_mask"].sum().to(get_device_id())
@@ -658,6 +677,11 @@ class VeOmniEngine(FSDPEngine):
                     )
                 if not forward_only:
                     loss.backward()
+                    if not return_model_output:
+                        # Standard training discards model_output (train_batch pops it); keeping it accumulates
+                        # full-length nested tensors across the mini-batch (∝ ppo_mini_batch * rollout_n) → OOM.
+                        # Specialized callers such as Tinker may opt in when their response requires these outputs.
+                        meta_info.pop("model_output", None)
 
                 output_lst.append(meta_info)
 
