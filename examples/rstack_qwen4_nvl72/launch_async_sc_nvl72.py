@@ -51,6 +51,7 @@ def _prep_node_env():
         "FLASHINFER_WORKSPACE_BASE": "/var/tmp/hal-shao-flashinfer",
         "HF_HOME": "/home/hal-shared/yuxuan-afd/shared/models/hf",
         "RAY_AUTH_MODE": "disabled",
+        "RAY_USE_UVLOOP": "0",
         "VLLM_WORKER_MULTIPROC_METHOD": "spawn",
         "VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR": f"{BASE}/cache/vllm_fi_autotune",
         "VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS": "flashinfer::trtllm_bf16_moe",
@@ -210,6 +211,8 @@ def run_head_node(
                     "TAG": tag,
                     "OUT": out_dir,
                     "DATA_DIR": cfg["data_dir"],
+                    "VERL_SRC": str(cfg["verl_src"]),
+                    "R": str(cfg["rstack_src"]),
                     "RSTACK_RUNS": f"/var/tmp/hal-shao-rstack-runs/{tag}",
                     "HF_MODULES_CACHE": "/var/tmp/hal-shao-hf-modules",
                     "TRAINER_NNODES": str(cfg["trainer_nnodes"]),
@@ -228,6 +231,7 @@ def run_head_node(
                     "LR_WARMUP": str(cfg["lr_warmup"]),
                     "WEIGHT_DECAY": str(cfg["weight_decay"]),
                     "NORM_ADV_STD": str(cfg["norm_adv_std"]),
+                    "ADV_NORM_MODE": str(cfg.get("adv_norm_mode") or ""),
                     "LOSS_AGG_MODE": str(cfg["loss_agg_mode"]),
                     "LOSS_TYPE": str(cfg["loss_type"]),
                     "CLIP_RATIO_LOW": str(cfg["clip_ratio_low"]),
@@ -249,12 +253,28 @@ def run_head_node(
                     "MAX_CKPTS": str(cfg["max_ckpts"]),
                     "TEST_FREQ": str(cfg["test_freq"]),
                     "VAL_BEFORE": "False",
-                    "PROMPT_LEN": "4096",
+                    "PROMPT_LEN": str(cfg["prompt_len"]),
                     "RESP_LEN": str(cfg["resp_len"]),
                     "UTIL": str(cfg["util"]),
                     "WORKERS": str(cfg["workers"]),
                     "FILTER_GROUPS": str(cfg["filter_groups"]),
                     "FILTER_GROUPS_METRIC": str(cfg["filter_groups_metric"]),
+                    "EXCLUDE_CUT_PASSES": str(cfg["exclude_cut_passes"]),
+                    "CUT_PASS_REWARD_THRESHOLD": str(cfg["cut_pass_reward_threshold"]),
+                    "ENABLE_GROUP_REL_SHAPING": str(cfg["enable_group_rel_shaping"]),
+                    "SR_GATE_THRESHOLD": str(cfg["sr_gate_threshold"]),
+                    "GROUP_REL_MAX_PENALTY": str(cfg["group_rel_max_penalty"]),
+                    "GROUP_REL_PERCENTILE": str(cfg["group_rel_percentile"]),
+                    "GROUP_REL_SPREAD_FLOOR": str(cfg["group_rel_spread_floor"]),
+                    "MIN_PASS_REWARD": str(cfg["min_pass_reward"]),
+                    "TOGGLE_PERIOD_STEPS": str(cfg["toggle_period_steps"]),
+                    "CUSTOM_SAMPLER_PATH": str(cfg.get("custom_sampler_path") or ""),
+                    "CUSTOM_SAMPLER_NAME": str(cfg.get("custom_sampler_name") or ""),
+                    "SAMPLER_DIFFICULTY_PROFILE": str(cfg.get("sampler_difficulty_profile") or ""),
+                    "SAMPLER_CURRICULUM_CONFIG": str(cfg.get("sampler_curriculum_config") or ""),
+                    "SAMPLER_SOURCE_PARQUETS": str(cfg.get("sampler_source_parquets") or ""),
+                    "CUSTOM_DATASET_PATH": str(cfg.get("custom_dataset_path") or ""),
+                    "CUSTOM_DATASET_NAME": str(cfg.get("custom_dataset_name") or ""),
                     "PARAM_OFFLOAD": str(cfg["param_offload"]),
                     "OPTIM_OFFLOAD": str(cfg["optim_offload"]),
                     "OPTIM_STATE_OFFLOAD": str(cfg["optim_state_offload"]),
@@ -275,8 +295,9 @@ def run_head_node(
                     train_env["LOW_PREC_RS"] = str(cfg["low_prec_rs"])
                 if cfg.get("loss_scale_factor"):
                     train_env["LOSS_SCALE_FACTOR"] = str(cfg["loss_scale_factor"])
+                run_sh = str(cfg["run_script"])
                 train_proc = subprocess.Popen(
-                    ["bash", f"{BASE}/scripts/run_nvl72_qwen4_async_sc.sh"],
+                    ["bash", run_sh],
                     env=train_env, stdout=dlf, stderr=subprocess.STDOUT, start_new_session=True,
                 )
                 rc = train_proc.wait()
@@ -296,6 +317,10 @@ def main():
     ap.add_argument("--rollout-nodes", required=True, help="Comma-separated rollout node IPs (may equal trainer-nodes for 1-node 2T+2R)")
     ap.add_argument("--tag", required=True)
     ap.add_argument("--curriculum", default="v3_balanced_24")
+    ap.add_argument("--data-dir", default="", help="Explicit dataset directory override (takes precedence over --curriculum)")
+    ap.add_argument("--verl-src", default=f"{BASE}/verl_v10_dev")
+    ap.add_argument("--rstack-src", default=f"{BASE}/rstack_v6_dev")
+    ap.add_argument("--run-script", default=str(Path(__file__).resolve().with_name("run_nvl72_qwen4_async_sc.sh")))
     ap.add_argument("--port", type=int, default=6440)
     ap.add_argument("--trainer-ngpus", type=int, default=2)
     ap.add_argument("--rollout-ngpus", type=int, default=2)
@@ -311,6 +336,7 @@ def main():
     ap.add_argument("--lr-warmup", type=int, default=0, help="Actor LR warmup steps")
     ap.add_argument("--weight-decay", default="0.01", help="Actor AdamW weight decay")
     ap.add_argument("--norm-adv-std", default="True", help="algorithm.norm_adv_by_std_in_grpo (True/False)")
+    ap.add_argument("--adv-norm-mode", default="", help="algorithm.adv_norm_mode (group|none|batch; empty=default)")
     ap.add_argument("--loss-agg-mode", default="token-mean", help="Actor loss_agg_mode (token-mean, seq-mean-token-sum-norm, etc.)")
     ap.add_argument("--loss-scale-factor", type=int, default=0, help="Constant loss_scale_factor for seq-mean-token-sum-norm (0 = unset)")
     ap.add_argument("--use-kl-loss", default="False", help="Enable KL loss against ref model (True/False)")
@@ -330,10 +356,28 @@ def main():
     ap.add_argument("--save-freq", type=int, default=10)
     ap.add_argument("--max-ckpts", type=int, default=6)
     ap.add_argument("--test-freq", type=int, default=-1)
-    ap.add_argument("--resp-len", type=int, default=131072)
+    ap.add_argument("--prompt-len", type=int, default=10240)
+    ap.add_argument("--resp-len", type=int, default=124928)
     ap.add_argument("--util", type=float, default=0.80)
     ap.add_argument("--filter-groups", default="True")
     ap.add_argument("--filter-groups-metric", default="reward")
+    ap.add_argument("--exclude-cut-passes", default="False")
+    ap.add_argument("--cut-pass-reward-threshold", type=float, default=0.5)
+    ap.add_argument("--enable-group-rel-shaping", default="False")
+    ap.add_argument("--sr-gate-threshold", type=float, default=0.50)
+    ap.add_argument("--group-rel-max-penalty", type=float, default=0.25)
+    ap.add_argument("--group-rel-percentile", type=float, default=50.0)
+    ap.add_argument("--group-rel-spread-floor", type=int, default=8000)
+    ap.add_argument("--min-pass-reward", type=float, default=0.60)
+    ap.add_argument("--toggle-period-steps", type=int, default=0)
+    ap.add_argument("--custom-sampler-path", default="")
+    ap.add_argument("--custom-sampler-name", default="")
+    ap.add_argument("--sampler-difficulty-profile", default="")
+    ap.add_argument("--sampler-curriculum-config", default="")
+    ap.add_argument("--sampler-source-parquets", default="")
+    ap.add_argument("--custom-dataset-path", default="")
+    ap.add_argument("--custom-dataset-name", default="")
+    ap.add_argument("--dry-run-hydra", action="store_true", help="Print exact Hydra overrides on CPU without touching Ray or GPUs")
     ap.add_argument("--loss-type", default="reinforce", help="bypass_mode loss_type (reinforce|ppo_clip)")
     ap.add_argument("--clip-ratio-low", type=float, default=0.2)
     ap.add_argument("--clip-ratio-high", type=float, default=0.2)
@@ -376,22 +420,12 @@ def main():
             node_resources[ip] = {"rollout": args.rollout_ngpus}
 
     total_gpus = len(all_nodes_order) * 4
-    stop_file = f"{RUNS}/{args.tag}/stop_workers.flag"
-    Path(f"{RUNS}/{args.tag}/logs").mkdir(parents=True, exist_ok=True)
-    if os.path.exists(stop_file):
-        os.remove(stop_file)
-
-    for _ in range(10):
-        try:
-            ray.init(address=ADDR, ignore_reinit_error=True)
-            break
-        except ConnectionError:
-            ray.shutdown()
-            time.sleep(5)
-
     cfg = {
         "tag": args.tag,
-        "data_dir": f"{RUNS}/datasets/libero90_{args.curriculum}",
+        "data_dir": args.data_dir if args.data_dir else f"{RUNS}/datasets/libero90_{args.curriculum}",
+        "verl_src": args.verl_src,
+        "rstack_src": args.rstack_src,
+        "run_script": args.run_script,
         "trainer_nnodes": len(trainer_ips),
         "trainer_ngpus": args.trainer_ngpus,
         "rollout_nnodes": len(rollout_ips),
@@ -408,6 +442,7 @@ def main():
         "lr_warmup": args.lr_warmup,
         "weight_decay": args.weight_decay,
         "norm_adv_std": args.norm_adv_std,
+        "adv_norm_mode": args.adv_norm_mode,
         "loss_agg_mode": args.loss_agg_mode,
         "loss_scale_factor": args.loss_scale_factor,
         "loss_type": args.loss_type,
@@ -430,10 +465,27 @@ def main():
         "save_freq": args.save_freq,
         "max_ckpts": args.max_ckpts,
         "test_freq": args.test_freq,
+        "prompt_len": args.prompt_len,
         "resp_len": args.resp_len,
         "util": args.util,
         "filter_groups": args.filter_groups,
         "filter_groups_metric": args.filter_groups_metric,
+        "exclude_cut_passes": args.exclude_cut_passes,
+        "cut_pass_reward_threshold": args.cut_pass_reward_threshold,
+        "enable_group_rel_shaping": args.enable_group_rel_shaping,
+        "sr_gate_threshold": args.sr_gate_threshold,
+        "group_rel_max_penalty": args.group_rel_max_penalty,
+        "group_rel_percentile": args.group_rel_percentile,
+        "group_rel_spread_floor": args.group_rel_spread_floor,
+        "min_pass_reward": args.min_pass_reward,
+        "toggle_period_steps": args.toggle_period_steps,
+        "custom_sampler_path": args.custom_sampler_path,
+        "custom_sampler_name": args.custom_sampler_name,
+        "sampler_difficulty_profile": args.sampler_difficulty_profile,
+        "sampler_curriculum_config": args.sampler_curriculum_config,
+        "sampler_source_parquets": args.sampler_source_parquets,
+        "custom_dataset_path": args.custom_dataset_path,
+        "custom_dataset_name": args.custom_dataset_name,
         "param_offload": args.param_offload,
         "optim_offload": args.optim_offload,
         "optim_state_offload": args.optim_state_offload,
@@ -450,6 +502,107 @@ def main():
         "tq_storage_units": args.tq_storage_units,
         "fleet_max_uses": args.fleet_max_uses,
     }
+    if args.dry_run_hydra:
+        dry_env = {
+            **os.environ,
+            "DRY_RUN_HYDRA": "1",
+            "TAG": cfg["tag"],
+            "OUT": f"{RUNS}/{cfg['tag']}",
+            "DATA_DIR": cfg["data_dir"],
+            "VERL_SRC": str(cfg["verl_src"]),
+            "R": str(cfg["rstack_src"]),
+            "RSTACK_RUNS": f"/var/tmp/hal-shao-rstack-runs/{cfg['tag']}",
+            "HF_MODULES_CACHE": "/var/tmp/hal-shao-hf-modules",
+            "TRAINER_NNODES": str(cfg["trainer_nnodes"]),
+            "TRAINER_NGPUS": str(cfg["trainer_ngpus"]),
+            "ROLLOUT_NNODES": str(cfg["rollout_nnodes"]),
+            "ROLLOUT_NGPUS": str(cfg["rollout_ngpus"]),
+            "TP": str(cfg["tp"]),
+            "EP": str(cfg["ep"]),
+            "SP": str(cfg["sp"]),
+            "PLE_SIZE": str(cfg["ple"]),
+            "BATCH": str(cfg["batch"]),
+            "MINI_BATCH": str(cfg["mini_batch"] if cfg.get("mini_batch") else (cfg["batch"] // cfg["param_sync_step"])),
+            "LR": str(cfg["lr"]),
+            "LR_SCHEDULER": str(cfg["lr_scheduler"]),
+            "LR_MIN": str(cfg["lr_min"]),
+            "LR_WARMUP": str(cfg["lr_warmup"]),
+            "WEIGHT_DECAY": str(cfg["weight_decay"]),
+            "NORM_ADV_STD": str(cfg["norm_adv_std"]),
+            "ADV_NORM_MODE": str(cfg.get("adv_norm_mode") or ""),
+            "LOSS_AGG_MODE": str(cfg["loss_agg_mode"]),
+            "LOSS_TYPE": str(cfg["loss_type"]),
+            "CLIP_RATIO_LOW": str(cfg["clip_ratio_low"]),
+            "CLIP_RATIO_HIGH": str(cfg["clip_ratio_high"]),
+            "USE_KL_LOSS": str(cfg["use_kl_loss"]),
+            "KL_LOSS_COEF": str(cfg["kl_loss_coef"]),
+            "KL_LOSS_TYPE": str(cfg["kl_loss_type"]),
+            "FREEZE_VISION": str(cfg["freeze_vision"]),
+            "KV_CACHE_DTYPE": str(cfg["kv_cache_dtype"]),
+            "ROLLOUT_IS": str(cfg["rollout_is"]),
+            "ROLLOUT_IS_THRESHOLD": str(cfg["rollout_is_threshold"]),
+            "DATA_SHUFFLE": str(cfg["data_shuffle"]),
+            "VAL_N": str(cfg["val_n"]),
+            "VAL_TOP_P": str(cfg["val_top_p"]),
+            "RSTACK_RECORD_MODE": str(cfg["record_mode"]),
+            "N": str(cfg["n"]),
+            "STEPS": str(cfg["steps"]),
+            "SAVE_FREQ": str(cfg["save_freq"]),
+            "MAX_CKPTS": str(cfg["max_ckpts"]),
+            "TEST_FREQ": str(cfg["test_freq"]),
+            "VAL_BEFORE": "False",
+            "PROMPT_LEN": str(cfg["prompt_len"]),
+            "RESP_LEN": str(cfg["resp_len"]),
+            "UTIL": str(cfg["util"]),
+            "WORKERS": str(cfg["workers"]),
+            "FILTER_GROUPS": str(cfg["filter_groups"]),
+            "FILTER_GROUPS_METRIC": str(cfg["filter_groups_metric"]),
+            "EXCLUDE_CUT_PASSES": str(cfg["exclude_cut_passes"]),
+            "CUT_PASS_REWARD_THRESHOLD": str(cfg["cut_pass_reward_threshold"]),
+            "ENABLE_GROUP_REL_SHAPING": str(cfg["enable_group_rel_shaping"]),
+            "SR_GATE_THRESHOLD": str(cfg["sr_gate_threshold"]),
+            "GROUP_REL_MAX_PENALTY": str(cfg["group_rel_max_penalty"]),
+            "GROUP_REL_PERCENTILE": str(cfg["group_rel_percentile"]),
+            "GROUP_REL_SPREAD_FLOOR": str(cfg["group_rel_spread_floor"]),
+            "MIN_PASS_REWARD": str(cfg["min_pass_reward"]),
+            "TOGGLE_PERIOD_STEPS": str(cfg["toggle_period_steps"]),
+            "CUSTOM_SAMPLER_PATH": str(cfg.get("custom_sampler_path") or ""),
+            "CUSTOM_SAMPLER_NAME": str(cfg.get("custom_sampler_name") or ""),
+            "SAMPLER_DIFFICULTY_PROFILE": str(cfg.get("sampler_difficulty_profile") or ""),
+            "SAMPLER_CURRICULUM_CONFIG": str(cfg.get("sampler_curriculum_config") or ""),
+            "SAMPLER_SOURCE_PARQUETS": str(cfg.get("sampler_source_parquets") or ""),
+            "CUSTOM_DATASET_PATH": str(cfg.get("custom_dataset_path") or ""),
+            "CUSTOM_DATASET_NAME": str(cfg.get("custom_dataset_name") or ""),
+            "PARAM_OFFLOAD": str(cfg["param_offload"]),
+            "OPTIM_OFFLOAD": str(cfg["optim_offload"]),
+            "OPTIM_STATE_OFFLOAD": str(cfg["optim_state_offload"]),
+            "SWAP_MEM_FRAC": str(cfg["swap_mem_frac"]),
+            "ASYNC_ACT_OFFLOAD": str(cfg["async_act_offload"]),
+            "PARAM_SYNC_STEP": str(cfg["param_sync_step"]),
+            "MAX_OFF_POLICY_THRESHOLD": str(cfg["max_off_policy_threshold"]),
+            "MAX_OFF_POLICY_STRATEGY": str(cfg["max_off_policy_strategy"]),
+            "WATERMARK_BATCHES": str(cfg["watermark_batches"]),
+            "MAX_OUTSTANDING_BATCHES": str(cfg["max_outstanding_batches"]),
+            "TOPK_LOG_PROBS": str(cfg["topk_log_probs"]),
+            "BUCKET_MB": str(cfg["bucket_mb"]),
+            "TQ_STORAGE_UNITS": str(cfg["tq_storage_units"]),
+            "RSTACK_FLEET_MAX_USES": str(cfg["fleet_max_uses"]),
+        }
+        res = subprocess.run(["bash", cfg["run_script"]], env=dry_env, check=True)
+        return res.returncode
+
+    stop_file = f"{RUNS}/{args.tag}/stop_workers.flag"
+    Path(f"{RUNS}/{args.tag}/logs").mkdir(parents=True, exist_ok=True)
+    if os.path.exists(stop_file):
+        os.remove(stop_file)
+
+    for _ in range(10):
+        try:
+            ray.init(address=ADDR, ignore_reinit_error=True)
+            break
+        except ConnectionError:
+            ray.shutdown()
+            time.sleep(5)
     try:
         worker_refs = [
             run_worker_node.options(resources={f"node:{wip}": 0.001}).remote(
