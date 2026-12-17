@@ -135,6 +135,9 @@ GROUP_REL_PERCENTILE="${GROUP_REL_PERCENTILE:-50.0}"
 GROUP_REL_SPREAD_FLOOR="${GROUP_REL_SPREAD_FLOOR:-8000}"
 MIN_PASS_REWARD="${MIN_PASS_REWARD:-0.60}"
 TOGGLE_PERIOD_STEPS="${TOGGLE_PERIOD_STEPS:-0}"
+LENGTH_WEIGHTED_BASELINE="${LENGTH_WEIGHTED_BASELINE:-False}"
+RESUME_MODE="${RESUME_MODE:-disable}"
+RESUME_FROM_PATH="${RESUME_FROM_PATH:-}"
 
 # Optional v10 Custom Curriculum Sampler & Heterogeneous Dataset Loader
 CUSTOM_SAMPLER_PATH="${CUSTOM_SAMPLER_PATH:-}"
@@ -358,6 +361,7 @@ HYDRA_ARGS=(
   algorithm.length_control.group_rel_spread_floor="$GROUP_REL_SPREAD_FLOOR"
   algorithm.length_control.min_pass_reward="$MIN_PASS_REWARD"
   algorithm.length_control.toggle_period_steps="$TOGGLE_PERIOD_STEPS"
+  algorithm.length_control.length_weighted_baseline="$LENGTH_WEIGHTED_BASELINE"
   algorithm.filter_groups.enable="$FILTER_GROUPS"
   algorithm.filter_groups.metric="$FILTER_GROUPS_METRIC"
   algorithm.filter_groups.max_num_gen_batches=0
@@ -529,6 +533,8 @@ HYDRA_ARGS=(
   trainer.max_actor_ckpt_to_keep="$MAX_CKPTS"
   trainer.val_before_train="$VAL_BEFORE"
   trainer.default_local_dir="$OUT/ckpt"
+  trainer.resume_mode="$RESUME_MODE"
+  ${RESUME_FROM_PATH:+"trainer.resume_from_path=$RESUME_FROM_PATH"}
   "$@"
 )
 

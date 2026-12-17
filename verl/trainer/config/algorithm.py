@@ -77,6 +77,7 @@ class LengthControlConfig(BaseConfig):
     group_rel_spread_floor: int = 8000
     min_pass_reward: float = 0.60
     toggle_period_steps: int = 0
+    length_weighted_baseline: bool = False
 
     def __post_init__(self):
         if not (0.0 <= self.sr_gate_threshold <= 1.0):

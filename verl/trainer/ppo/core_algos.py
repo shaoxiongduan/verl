@@ -348,6 +348,7 @@ def compute_grpo_outcome_advantage(
         )
     exclude_cut_passes = bool(_cfg_get(length_ctrl, "exclude_cut_passes", False))
     enable_group_rel = bool(_cfg_get(length_ctrl, "enable_group_rel_shaping", False))
+    length_weighted_baseline = bool(_cfg_get(length_ctrl, "length_weighted_baseline", False))
     use_length_ctrl = exclude_cut_passes or enable_group_rel
 
     scores = token_level_rewards.sum(dim=-1).clone()
@@ -467,6 +468,7 @@ def compute_grpo_outcome_advantage(
 
         centered = torch.zeros_like(scores)
         id2std: dict[Any, torch.Tensor] = {}
+        seq_lengths = response_mask.sum(dim=-1).to(dtype=scores.dtype)
         for idx, group_idxs in id2indices.items():
             valid_idxs = [i for i in group_idxs if not excluded[i]]
             if len(valid_idxs) == 0:
@@ -481,8 +483,20 @@ def compute_grpo_outcome_advantage(
                 id2std[idx] = scores.new_tensor(1.0)
             else:
                 valid_scores = scores[valid_idxs]
-                g_mean = torch.mean(valid_scores)
-                id2std[idx] = torch.std(valid_scores)
+                if length_weighted_baseline:
+                    valid_lens = seq_lengths[valid_idxs]
+                    total_len = valid_lens.sum()
+                    if total_len > 0:
+                        w = valid_lens / total_len
+                        g_mean = torch.sum(w * valid_scores)
+                        g_var = torch.sum(w * (valid_scores - g_mean).pow(2))
+                        id2std[idx] = torch.sqrt(g_var.clamp(min=0.0))
+                    else:
+                        g_mean = torch.mean(valid_scores)
+                        id2std[idx] = torch.std(valid_scores)
+                else:
+                    g_mean = torch.mean(valid_scores)
+                    id2std[idx] = torch.std(valid_scores)
                 for i in valid_idxs:
                     centered[i] = scores[i] - g_mean
 
@@ -509,6 +523,15 @@ def compute_grpo_outcome_advantage(
             excluded_t = torch.tensor(excluded, device=response_mask.device, dtype=torch.bool)
             effective_mask[excluded_t] = 0
         advantages = adv.unsqueeze(-1) * effective_mask
+
+        if metrics_out is not None and (use_length_ctrl or length_weighted_baseline):
+            eff_lens = effective_mask.sum(dim=-1).to(dtype=scores.dtype)
+            abs_tok_mass = (adv.abs() * eff_lens).sum().item()
+            neg_tok_mass = (adv.clamp(max=0.0).abs() * eff_lens).sum().item()
+            metrics_out["training/length_ctrl/opo_baseline_active"] = 1.0 if length_weighted_baseline else 0.0
+            metrics_out["training/length_ctrl/neg_token_adv_mass_frac"] = (
+                float(neg_tok_mass / abs_tok_mass) if abs_tok_mass > 0.0 else 0.5
+            )
 
     return advantages, advantages
 

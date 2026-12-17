@@ -155,6 +155,10 @@ algorithm:
     # Optional Kimi K2.5 Toggle schedule: 0 = always SR-gated; >0 alternates m steps active / m steps unconstrained
     toggle_period_steps: 0
 
+    # OPO (arXiv:2505.23585) length-weighted group baseline b_q* = sum(L_i * r_i) / sum(L_i)
+    # Balances positive & negative token gradient mass to exact 50/50 under token-mean when FAILs are longer than PASSes
+    length_weighted_baseline: False
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 
