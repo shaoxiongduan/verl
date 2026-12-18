@@ -954,3 +954,31 @@ def test_reissue_rejects_completed_sessions_exceeding_rollout_n(monkeypatch):
 
     with pytest.raises(ValueError, match="exceeding actor_rollout_ref.rollout.n=2"):
         actor._reissue_inflight_prompts()
+
+
+def test_refill_to_watermark_handles_zero_prompt_backpressure_without_spinning():
+    from tensordict import TensorDict
+
+    actor = _async_stub()
+    actor.default_rollout_n = 8
+    actor.watermark_sessions = 64
+    actor.max_outstanding_groups = 16
+    actor.input_exhausted = False
+    actor._wakeup = asyncio.Event()
+    actor.unfinished_session_count = lambda _p, _n: 0
+    actor.outstanding_group_count = lambda _p: 0
+    dispatched = []
+    actor._register_prompts = lambda b, p: dispatched.append(("register", len(b), p))
+    actor.agent_loop_manager = SimpleNamespace(generate_sequences=lambda b: dispatched.append(("gen", len(b))))
+
+    # Subclass returning None from _next_train_batch (backpressure-capped)
+    actor._next_train_batch = lambda _n: None
+    assert actor._refill_to_watermark() == 0
+    assert dispatched == []
+    assert not actor._wakeup.is_set()
+
+    # Subclass returning an empty TensorDict from _next_train_batch
+    actor._next_train_batch = lambda _n: TensorDict({}, batch_size=[0])
+    assert actor._refill_to_watermark() == 0
+    assert dispatched == []
+    assert not actor._wakeup.is_set()

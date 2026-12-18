@@ -226,3 +226,54 @@ def test_rollout_failure_evicted_samples_are_summed_across_iterations():
     agg.add_step_metrics({"training/rollout_failure/evicted_samples": 1})
     agg.add_step_metrics({"training/rollout_failure/evicted_samples": 2})
     assert agg.get_aggregated_metrics()["training/rollout_failure/evicted_samples"] == pytest.approx(3.0)
+
+
+def test_curriculum_batch_shares_weighted_avg_and_events_sum_while_gauges_last():
+    agg = MetricsAggregator()
+    agg.add_step_metrics(
+        {
+            "curriculum/batch_share/libero_franka": 0.30,
+            "curriculum/kept_share/libero_franka": 0.25,
+            "curriculum/dispatched_share/libero_franka": 0.20,
+            "curriculum/staleness_shield_picks": 12,
+            "curriculum/stratify_wait_s": 1.5,
+            "curriculum/promotions_total": 40,
+            "curriculum/retirements_total": 5,
+            "curriculum/n_active_frontier": 300,
+            "curriculum/sr_family/libero_franka": 0.44,
+            "curriculum/family_target_share/libero_franka": 0.1875,
+            "curriculum/overall_p_hat": 0.35,
+        },
+        sample_count=32,
+    )
+    agg.add_step_metrics(
+        {
+            "curriculum/batch_share/libero_franka": 0.10,
+            "curriculum/kept_share/libero_franka": 0.15,
+            "curriculum/dispatched_share/libero_franka": 0.10,
+            "curriculum/staleness_shield_picks": 2,
+            "curriculum/stratify_wait_s": 2.25,
+            "curriculum/promotions_total": 41,
+            "curriculum/retirements_total": 6,
+            "curriculum/n_active_frontier": 299,
+            "curriculum/sr_family/libero_franka": 0.45,
+            "curriculum/family_target_share/libero_franka": 0.1875,
+            "curriculum/overall_p_hat": 0.36,
+        },
+        sample_count=96,
+    )
+    out = agg.get_aggregated_metrics()
+    # Weighted average across (32, 96) weights -> 0.25 * v0 + 0.75 * v1
+    assert out["curriculum/batch_share/libero_franka"] == pytest.approx(0.15)
+    assert out["curriculum/kept_share/libero_franka"] == pytest.approx(0.175)
+    assert out["curriculum/dispatched_share/libero_franka"] == pytest.approx(0.125)
+    # Event counts / durations sum across mini-batches
+    assert out["curriculum/staleness_shield_picks"] == pytest.approx(14.0)
+    assert out["curriculum/stratify_wait_s"] == pytest.approx(3.75)
+    # Point-in-time state/counter gauges remain "last"
+    assert out["curriculum/promotions_total"] == pytest.approx(41.0)
+    assert out["curriculum/retirements_total"] == pytest.approx(6.0)
+    assert out["curriculum/n_active_frontier"] == pytest.approx(299.0)
+    assert out["curriculum/sr_family/libero_franka"] == pytest.approx(0.45)
+    assert out["curriculum/family_target_share/libero_franka"] == pytest.approx(0.1875)
+    assert out["curriculum/overall_p_hat"] == pytest.approx(0.36)

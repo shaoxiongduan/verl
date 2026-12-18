@@ -51,6 +51,8 @@ class MetricsAggregator:
                 "training/rollout_logprobs_mismatch_count",
                 "training/length_ctrl/cut_pass_excluded_count",
                 "training/length_ctrl/cut_fail_count",
+                "curriculum/staleness_shield_picks",
+                "curriculum/stratify_wait_s",
             ],
             "last": [
                 "training/global_step",
@@ -92,9 +94,21 @@ class MetricsAggregator:
 
         metric_lower = metric_name.lower()
         if metric_lower.startswith("curriculum/"):
-            # Curriculum gauges and cumulative totals (promotions_total, retirements_total,
-            # total_observed_groups, n_active_frontier, etc.) are point-in-time snapshots
-            # emitted per mini-batch; summing across parameter_sync_step would double them.
+            if (
+                metric_lower.startswith("curriculum/batch_share/")
+                or metric_lower.startswith("curriculum/kept_share/")
+                or metric_lower.startswith("curriculum/dispatched_share/")
+            ):
+                return "weighted_avg"
+            if metric_lower in (
+                "curriculum/staleness_shield_picks",
+                "curriculum/stratify_wait_s",
+            ):
+                return "sum"
+            # Point-in-time curriculum gauges and cumulative totals (promotions_total,
+            # retirements_total, total_observed_groups, n_active_frontier, sr_family/*,
+            # family_target_share/*, overall_p_hat, etc.) use "last" so multi-minibatch
+            # steps never double-count snapshots.
             return "last"
         if metric_lower.endswith("/lr") or metric_lower.endswith("_lr") or metric_lower == "lr":
             return "last"

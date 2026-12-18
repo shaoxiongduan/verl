@@ -500,6 +500,8 @@ class StreamingDataloader:
     def _submit_batch_to_rollout(self, batch: TensorDict, partition_id: str) -> int:
         if self.agent_loop_manager is None:
             raise RuntimeError("AgentLoopManager is not initialized; call init_agent_loop_manager() first.")
+        if batch is None or len(batch) == 0:
+            return 0
         self._register_prompts(batch, partition_id)
         self.agent_loop_manager.generate_sequences(batch)
         return len(batch)
@@ -507,7 +509,10 @@ class StreamingDataloader:
     def _refill_exact(self, num_prompts: int) -> int:
         if num_prompts <= 0:
             return 0
-        return self._submit_batch_to_rollout(self._next_train_batch(num_prompts), "train")
+        batch = self._next_train_batch(num_prompts)
+        if batch is None or len(batch) == 0:
+            return 0
+        return self._submit_batch_to_rollout(batch, "train")
 
     # ------------------------------------------------------------------ #
     # TransferQueue control plane
@@ -1121,6 +1126,8 @@ class StreamingDataloaderAsync(StreamingDataloader):
         return len(sampleable_keys) >= batch_size
 
     def _submit_batch_to_rollout(self, batch: TensorDict, partition_id: str) -> int:
+        if batch is None or len(batch) == 0:
+            return 0
         # TODO: support per-prompt `__rollout_n__` in async trainers.
         if partition_id == "train" and "__rollout_n__" in batch:
             values = batch["__rollout_n__"]
