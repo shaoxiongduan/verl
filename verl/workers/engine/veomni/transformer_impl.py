@@ -801,6 +801,51 @@ class VeOmniEngine(FSDPEngine):
             local_path=local_path, hdfs_path=hdfs_path, del_local_after_load=del_local_after_load
         )
 
+        # If optimizer_config.lr differs from the resumed checkpoint's base_lr, rescale
+        # optimizer param_groups and lr_scheduler base_lrs cleanly while preserving Adam
+        # moments and scheduler step count (no-op when configured lr matches checkpoint).
+        if self.optimizer is not None and self.optimizer_config is not None:
+            target_lr = float(
+                (self.optimizer_config.override_optimizer_config or {}).get("lr", self.optimizer_config.lr)
+            )
+            schedulers = (
+                list(self.lr_scheduler.values())
+                if isinstance(self.lr_scheduler, dict)
+                else ([self.lr_scheduler] if self.lr_scheduler is not None else [])
+            )
+            loaded_base_lrs = [
+                float(b) for s in schedulers for b in getattr(s, "base_lrs", []) if float(b) > 0.0
+            ]
+            if not loaded_base_lrs:
+                loaded_base_lrs = [
+                    float(pg.get("initial_lr", pg.get("lr", 0.0)))
+                    for pg in self.optimizer.param_groups
+                    if float(pg.get("initial_lr", pg.get("lr", 0.0))) > 0.0
+                ]
+            if loaded_base_lrs:
+                old_base_lr = loaded_base_lrs[0]
+                if abs(target_lr - old_base_lr) / max(old_base_lr, 1e-12) > 1e-6:
+                    scale = target_lr / old_base_lr
+                    for pg in self.optimizer.param_groups:
+                        for key in ("lr", "initial_lr"):
+                            if key in pg:
+                                val = pg[key]
+                                if isinstance(val, torch.Tensor):
+                                    val.mul_(scale)
+                                else:
+                                    pg[key] = float(val) * scale
+                    for s in schedulers:
+                        if hasattr(s, "base_lrs"):
+                            s.base_lrs = [float(b) * scale for b in s.base_lrs]
+                        if hasattr(s, "_last_lr"):
+                            s._last_lr = [float(l) * scale for l in s._last_lr]
+                    if not torch.distributed.is_initialized() or torch.distributed.get_rank() == 0:
+                        logger.warning(
+                            f"VeOmniEngine.load_checkpoint: rescaled resumed LR base "
+                            f"{old_base_lr:.3e} -> {target_lr:.3e} (scale={scale:.6f}, "
+                            f"Adam moments preserved)."
+                        )
+
         torch.distributed.barrier()
         if self._is_offload_param:
             offload_veomni_model_to_cpu(self.module)
