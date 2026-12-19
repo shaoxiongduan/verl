@@ -166,6 +166,10 @@ algorithm:
     # After clip_pass_advantage_zero, rescale negative advantages per group so pos/neg token mass stays exact 50/50
     rebalance_pos_neg_token_mass: False
 
+    # Parameter-free within-group PASS efficiency utility: r_pass = min(1, (L_anchor / L_i)^beta) (0.0 = disabled)
+    pass_len_power_beta: 0.0
+    pass_len_anchor_percentile: 25.0
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 

@@ -80,6 +80,8 @@ class LengthControlConfig(BaseConfig):
     length_weighted_baseline: bool = False
     clip_pass_advantage_zero: bool = False
     rebalance_pos_neg_token_mass: bool = False
+    pass_len_power_beta: float = 0.0
+    pass_len_anchor_percentile: float = 25.0
 
     def __post_init__(self):
         if not (0.0 <= self.sr_gate_threshold <= 1.0):

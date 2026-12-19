@@ -138,6 +138,8 @@ TOGGLE_PERIOD_STEPS="${TOGGLE_PERIOD_STEPS:-0}"
 LENGTH_WEIGHTED_BASELINE="${LENGTH_WEIGHTED_BASELINE:-False}"
 CLIP_PASS_ADVANTAGE_ZERO="${CLIP_PASS_ADVANTAGE_ZERO:-False}"
 REBALANCE_POS_NEG_TOKEN_MASS="${REBALANCE_POS_NEG_TOKEN_MASS:-False}"
+PASS_LEN_POWER_BETA="${PASS_LEN_POWER_BETA:-0.0}"
+PASS_LEN_ANCHOR_PERCENTILE="${PASS_LEN_ANCHOR_PERCENTILE:-25.0}"
 RESUME_MODE="${RESUME_MODE:-disable}"
 RESUME_FROM_PATH="${RESUME_FROM_PATH:-}"
 
@@ -366,6 +368,8 @@ HYDRA_ARGS=(
   algorithm.length_control.length_weighted_baseline="$LENGTH_WEIGHTED_BASELINE"
   algorithm.length_control.clip_pass_advantage_zero="$CLIP_PASS_ADVANTAGE_ZERO"
   algorithm.length_control.rebalance_pos_neg_token_mass="$REBALANCE_POS_NEG_TOKEN_MASS"
+  algorithm.length_control.pass_len_power_beta="$PASS_LEN_POWER_BETA"
+  algorithm.length_control.pass_len_anchor_percentile="$PASS_LEN_ANCHOR_PERCENTILE"
   algorithm.filter_groups.enable="$FILTER_GROUPS"
   algorithm.filter_groups.metric="$FILTER_GROUPS_METRIC"
   algorithm.filter_groups.max_num_gen_batches=0

@@ -351,7 +351,9 @@ def compute_grpo_outcome_advantage(
     length_weighted_baseline = bool(_cfg_get(length_ctrl, "length_weighted_baseline", False))
     clip_pass_adv_zero = bool(_cfg_get(length_ctrl, "clip_pass_advantage_zero", False))
     rebalance_pos_neg = bool(_cfg_get(length_ctrl, "rebalance_pos_neg_token_mass", False))
-    use_length_ctrl = exclude_cut_passes or enable_group_rel
+    pass_len_power_beta = float(_cfg_get(length_ctrl, "pass_len_power_beta", 0.0))
+    pass_len_anchor_pct = float(_cfg_get(length_ctrl, "pass_len_anchor_percentile", 25.0))
+    use_length_ctrl = exclude_cut_passes or enable_group_rel or (pass_len_power_beta > 0.0)
 
     scores = token_level_rewards.sum(dim=-1).clone()
 
@@ -429,7 +431,18 @@ def compute_grpo_outcome_advantage(
                     and group_sr >= sr_gate_threshold
                     and len(clean_pass_idxs) >= 2
                 )
-                if gate_fired:
+                if pass_len_power_beta > 0.0 and len(clean_pass_idxs) >= 2:
+                    pass_lengths = [max(1.0, assistant_out_tokens[i]) for i in clean_pass_idxs]
+                    anchor_len = float(np.percentile(pass_lengths, pass_len_anchor_pct))
+                    for i in clean_pass_idxs:
+                        li = max(1.0, assistant_out_tokens[i])
+                        cur_score = float(scores[i].item())
+                        factor = min(1.0, (anchor_len / li) ** pass_len_power_beta)
+                        new_score = cur_score * factor
+                        applied_pen = max(0.0, cur_score - new_score)
+                        scores[i] = new_score
+                        clean_pass_penalties.append(applied_pen)
+                elif gate_fired:
                     num_gated_groups += 1
                     pass_lengths = [assistant_out_tokens[i] for i in clean_pass_idxs]
                     budget = float(np.percentile(pass_lengths, group_rel_percentile))
