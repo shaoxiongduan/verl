@@ -381,5 +381,94 @@ def test_kl_penalty_k3_plus_uses_k2_gradient():
     assert torch.allclose(grad_plus, grad_k2)
 
 
+def test_grpo_l_p25_linear_clip_pass_adv_zero_and_opo_50_50():
+    """Verify exact v12.3/v12.5 L_p25/L (method='linear'), clip_pass_advantage_zero,
+    and exact 50/50 OPO neg_token_adv_mass_frac under length_weighted_baseline + rebalance.
+    """
+    # Group 0 (k=2 passes + 2 fails): pass lengths [100, 300]
+    # method='linear' -> anchor = 100 + 0.25*(300-100) = 150.0 (vs method='lower' -> 100.0)
+    # shaped pass scores: [1.0, 150/300 = 0.5], fails: [0.0, 0.0]
+    # Group 1 (k=3 passes + 1 fail): pass lengths [100, 100, 500], fail len 50
+    # method='linear' -> anchor = np.percentile([100, 100, 500], 25, method='linear') = 100.0
+    # shaped pass scores: [1.0, 1.0, 100/500 = 0.2], fail: [0.0]
+    # Because slow pass (len=500, score=0.2) has huge length weight, check clip_pass_advantage_zero!
+    # Make Group 1 pass lengths [100, 100, 400] and fail len 20 -> weighted mean > 0.25 so slow pass adv < 0 -> clipped!
+    # Wait: weighted mean = (100*1 + 100*1 + 400*0.25 + 20*0) / 620 = 300 / 620 = 0.4839 > 0.25!
+    # So slow pass (0.25 - 0.4839 < 0) gets clipped to 0.0!
+    lengths = [100, 300, 200, 200, 100, 100, 400, 20]
+    raw_rewards = [1.0, 1.0, 0.0, 0.0, 1.0, 1.0, 1.0, 0.0]
+    index = np.array(["g0", "g0", "g0", "g0", "g1", "g1", "g1", "g1"], dtype=object)
+
+    max_len = max(lengths)
+    bsz = len(lengths)
+    response_mask = torch.zeros((bsz, max_len), dtype=torch.float32)
+    token_level_rewards = torch.zeros((bsz, max_len), dtype=torch.float32)
+    for i, (L, r) in enumerate(zip(lengths, raw_rewards)):
+        response_mask[i, :L] = 1.0
+        token_level_rewards[i, L - 1] = r
+
+    cfg = {
+        "adv_norm_mode": "group",
+        "length_control": {
+            "exclude_cut_passes": True,
+            "cut_pass_reward_threshold": 0.5,
+            "enable_group_rel_shaping": False,
+            "length_weighted_baseline": True,
+            "clip_pass_advantage_zero": True,
+            "rebalance_pos_neg_token_mass": True,
+            "pass_len_power_beta": 1.0,
+            "pass_len_anchor_percentile": 25.0,
+        },
+    }
+    ntb = {
+        "raw_reward": np.array(raw_rewards, dtype=np.float32),
+        "is_rl_cut_stop": np.array([False] * bsz, dtype=bool),
+        "assistant_out_tokens": np.array(lengths, dtype=np.float32),
+    }
+
+    metrics: dict[str, float] = {}
+    adv, ret = compute_grpo_outcome_advantage(
+        token_level_rewards=token_level_rewards,
+        response_mask=response_mask,
+        index=index,
+        config=cfg,
+        non_tensor_batch=ntb,
+        metrics_out=metrics,
+    )
+    assert torch.allclose(adv, ret)
+
+    # 1. Exact mean_pass_penalty under method='linear':
+    # g0 passes: [100, 300] -> anchor=150 -> pens = [0.0, 0.5]
+    # g1 passes: [100, 100, 400] -> anchor=100 -> pens = [0.0, 0.0, 0.75]
+    # mean_pass_penalty = (0 + 0.5 + 0 + 0 + 0.75) / 5 = 0.25
+    # (Under method='lower', g0 anchor would be 100 -> pen=2/3 -> mean would be 0.283333!)
+    assert metrics["training/length_ctrl/mean_pass_penalty"] == pytest.approx(0.25, abs=1e-6)
+
+    # 2. Verify g0 exact advantages with method='linear' (anchor=150 -> scores=[1.0, 0.5, 0.0, 0.0]):
+    # OPO weighted mean for g0: (100*1.0 + 300*0.5) / 800 = 250/800 = 0.3125
+    # Both g0 passes > 0.3125 -> both positive!
+    g0_scalar = [float(adv[i, 0].item()) for i in range(4)]
+    assert g0_scalar[0] > g0_scalar[1] > 0.0
+    assert g0_scalar[2] < 0.0 and g0_scalar[3] < 0.0
+    # Ratio of g0 pass advantages before/after norm is (1.0 - 0.3125) / (0.5 - 0.3125) = 0.6875 / 0.1875 = 11/3
+    assert g0_scalar[0] / g0_scalar[1] == pytest.approx(11.0 / 3.0, rel=1e-5)
+
+    # 3. Verify clip_pass_advantage_zero clipped the slow pass in g1 (idx 6) to 0.0 (never negative):
+    g1_scalar = [float(adv[i, 0].item()) for i in range(4, 8)]
+    assert g1_scalar[0] > 0.0 and g1_scalar[1] > 0.0
+    assert g1_scalar[2] == pytest.approx(0.0, abs=1e-7)
+    assert g1_scalar[3] < 0.0
+    assert metrics["training/length_ctrl/pass_adv_clipped_zero_count"] == pytest.approx(1.0)
+    assert metrics["training/length_ctrl/pass_adv_clipped_zero_frac"] == pytest.approx(1.0 / 5.0)
+
+    # 4. Verify exact 50/50 OPO token advantage mass balance (globally AND per group):
+    assert metrics["training/length_ctrl/opo_baseline_active"] == 1.0
+    assert metrics["training/length_ctrl/neg_token_adv_mass_frac"] == pytest.approx(0.5, abs=1e-6)
+    for idxs in (range(0, 4), range(4, 8)):
+        pos_mass = sum(lengths[i] * max(0.0, float(adv[i, 0].item())) for i in idxs)
+        neg_mass = sum(lengths[i] * max(0.0, -float(adv[i, 0].item())) for i in idxs)
+        assert pos_mass == pytest.approx(neg_mass, rel=1e-5)
+
+
 if __name__ == "__main__":
     unittest.main()

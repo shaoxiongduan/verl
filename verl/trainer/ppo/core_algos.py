@@ -433,7 +433,7 @@ def compute_grpo_outcome_advantage(
                 )
                 if pass_len_power_beta > 0.0 and len(clean_pass_idxs) >= 2:
                     pass_lengths = [max(1.0, assistant_out_tokens[i]) for i in clean_pass_idxs]
-                    anchor_len = float(np.percentile(pass_lengths, pass_len_anchor_pct, method="lower"))
+                    anchor_len = float(np.percentile(pass_lengths, pass_len_anchor_pct, method="linear"))
                     for i in clean_pass_idxs:
                         li = max(1.0, assistant_out_tokens[i])
                         cur_score = float(scores[i].item())
