@@ -243,6 +243,9 @@ def hf_processor(name_or_path, **kwargs):
                 # Gemma4 uses standard 1D RoPE -> no get_rope_index to bind. Disable its strict
                 # per-image-token check (which Qwen's processor lacks).
                 processor.validate_inputs = lambda *args, **kwargs: None
+            case "MuseGlimmerProcessor":
+                # MuseGlimmer uses standard 1D RoPE (with NoPE on full-attention layers) -> no get_rope_index.
+                pass
             case _:
                 raise ValueError(f"Unsupported processor type: {processor.__class__.__name__}")
 

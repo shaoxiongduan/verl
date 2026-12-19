@@ -542,7 +542,15 @@ def _select_fsdp2_wrap_targets(model, fsdp_transformer_layer_cls_to_wrap):
     When tie_word_embeddings is True, embed_tokens and lm_head share weights and
     must not be wrapped separately.
     """
-    _tie = getattr(model.config, "tie_word_embeddings", False)
+    _tie = getattr(model.config, "tie_word_embeddings", None)
+    if _tie is None:
+        _text_cfg = (
+            model.config.get_text_config()
+            if hasattr(model.config, "get_text_config")
+            else getattr(model.config, "text_config", model.config)
+        )
+        _tie = getattr(_text_cfg, "tie_word_embeddings", False)
+    _tie = bool(_tie)
     # Fused output-head adapters invoke lm_head through fused_lm_head_forward
     # (register_fsdp_forward_method), so untied lm_head can be sharded as its own FSDPModule.
     _wrap_by_name = set() if _tie else {"embed_tokens", "lm_head"}

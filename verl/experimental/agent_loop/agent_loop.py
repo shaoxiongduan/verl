@@ -1030,7 +1030,11 @@ class AgentLoopWorker:
                 mm_processor_kwargs=mm_kwargs,
             )
         else:
-            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=True)
+            # If any media placeholder token (e.g. MuseGlimmer `<|patch|>`) is registered as a
+            # special token, `skip_special_tokens=True` strips it and fails processor validation.
+            special_ids = set(getattr(self.tokenizer, "all_special_ids", ()) or ())
+            keep_special = bool(collapse_ids & special_ids)
+            current_text = self.tokenizer.decode(collapsed_ids, skip_special_tokens=not keep_special)
             multi_modal_inputs = build_multimodal_processor_inputs(
                 self.processor,
                 text=[current_text],

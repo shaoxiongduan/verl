@@ -34,6 +34,7 @@ from verl.workers.rollout.vllm.patch.lora_patch import TensorLoRARequest, VLLMHi
 from verl.workers.rollout.vllm.patch.model_patch import (
     monkey_patch_compute_logits,
     patch_vllm_moe_model_weight_loader,
+    patch_vllm_muse_glimmer_ij_pos_encoding,
 )
 from verl.workers.rollout.vllm.patch.quant_patch import (
     apply_vllm_quant_patches,
@@ -243,6 +244,8 @@ class vLLMColocateWorkerExtension:
         load_format = str(getattr(load_config, "load_format", "dummy") or "dummy").lower()
         model_config = getattr(vllm_config, "model_config", None)
         architectures = getattr(model_config, "architectures", None) or ()
+        if any("MuseGlimmer" in str(arch) for arch in architectures):
+            patch_vllm_muse_glimmer_ij_pos_encoding()
 
         instance = super().__new__(cls)
         instance._nvfp4_per_token_config = nvfp4_per_token_config

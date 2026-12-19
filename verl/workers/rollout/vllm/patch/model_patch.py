@@ -215,3 +215,51 @@ def monkey_patch_compute_logits(model, vocab_size: int, banned_token_ids: Option
         return logits
 
     model.compute_logits = MethodType(compute_logits, model)
+
+
+def patch_vllm_muse_glimmer_ij_pos_encoding() -> bool:
+    """Respect ``vision_config.use_ij_pos_encoding`` (Muse-Glimmer 1.5+) in vLLM's MuseGlimmerVisionEncoder.
+
+    Mirrors upstream vLLM PR #75696: Muse-Glimmer 1.0 swaps `(grid_height, grid_width)` inside
+    `_get_pos_emb_layout`, while Muse-Glimmer 1.5 sets `use_ij_pos_encoding=True` and uses
+    row-major `(i, j)` indexing without swapping. Skips patching automatically if the installed
+    vLLM already implements `use_ij_pos_encoding`.
+    """
+    import inspect
+    from functools import wraps
+
+    try:
+        from vllm.model_executor.models.muse_glimmer import MuseGlimmerVisionEncoder
+    except ImportError:
+        return False
+
+    orig_layout = getattr(MuseGlimmerVisionEncoder, "_get_pos_emb_layout", None)
+    orig_init = getattr(MuseGlimmerVisionEncoder, "__init__", None)
+    if orig_layout is None or orig_init is None:
+        return False
+    if getattr(orig_layout, "_verl_ij_pos_patched", False):
+        return True
+    try:
+        if "use_ij_pos_encoding" in inspect.getsource(orig_layout):
+            return False
+    except (OSError, TypeError):
+        pass
+
+    @wraps(orig_init)
+    def patched_init(self, config, *args, **kwargs):
+        orig_init(self, config, *args, **kwargs)
+        vision_cfg = getattr(config, "vision_config", config)
+        self.use_ij_pos_encoding = bool(getattr(vision_cfg, "use_ij_pos_encoding", False))
+
+    @wraps(orig_layout)
+    def patched_layout(self, grid_height: int, grid_width: int):
+        if getattr(self, "use_ij_pos_encoding", False):
+            # Counteract the unconditional `grid_height, grid_width = grid_width, grid_height`
+            # in pre-1.5 vLLM so `h_grid` / `w_grid` use true `(grid_height, grid_width)`.
+            return orig_layout(self, grid_width, grid_height)
+        return orig_layout(self, grid_height, grid_width)
+
+    patched_layout._verl_ij_pos_patched = True
+    MuseGlimmerVisionEncoder.__init__ = patched_init
+    MuseGlimmerVisionEncoder._get_pos_emb_layout = patched_layout
+    return True

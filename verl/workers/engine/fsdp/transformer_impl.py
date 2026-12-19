@@ -277,8 +277,13 @@ class FSDPEngine(BaseEngine):
 
         torch_dtype = PrecisionType.to_dtype(torch_dtype)
 
+        hf_cfg = self.model_config.hf_config
+        text_cfg = hf_cfg.get_text_config() if hasattr(hf_cfg, "get_text_config") else getattr(hf_cfg, "text_config", hf_cfg)
+        tie_emb = getattr(hf_cfg, "tie_word_embeddings", None)
+        if tie_emb is None:
+            tie_emb = getattr(text_cfg, "tie_word_embeddings", False)
         init_context = get_init_weight_context_manager(
-            use_meta_tensor=not self.model_config.hf_config.tie_word_embeddings, mesh=self.device_mesh
+            use_meta_tensor=not bool(tie_emb), mesh=self.device_mesh
         )
 
         with init_context(), warnings.catch_warnings():
@@ -287,12 +292,19 @@ class FSDPEngine(BaseEngine):
             if self.model_config.model_type == "language_model":
                 auto_class = get_hf_auto_model_class(hf_config=self.model_config.hf_config)
 
-                module = auto_class.from_pretrained(
-                    pretrained_model_name_or_path=self.model_config.local_path,
-                    torch_dtype=torch_dtype,
-                    config=self.model_config.hf_config,
-                    trust_remote_code=self.model_config.trust_remote_code,
-                )
+                from transformers import PreTrainedModel
+
+                from_pretrained_kwargs = {
+                    "pretrained_model_name_or_path": self.model_config.local_path,
+                    "torch_dtype": torch_dtype,
+                    "config": self.model_config.hf_config,
+                    "trust_remote_code": self.model_config.trust_remote_code,
+                }
+                # Transformers v5 defaults `use_kernels=True`, which calls `kernels.kernelize` on
+                # meta-device ranks during FSDP init and raises ValueError("Unsupported device type 'meta'").
+                if hasattr(PreTrainedModel, "set_use_kernels"):
+                    from_pretrained_kwargs["use_kernels"] = False
+                module = auto_class.from_pretrained(**from_pretrained_kwargs)
 
                 # Strip sub-modules listed in _verl_strip_modules (e.g.
                 # talker / code2wav for Qwen3-Omni Thinker-only training).
@@ -510,7 +522,8 @@ class FSDPEngine(BaseEngine):
     def _build_optimizer(self, module):
         from verl.workers.config.optimizer import build_optimizer
 
-        optimizer = build_optimizer(module.parameters(), self.optimizer_config)
+        params = [p for p in module.parameters() if p.requires_grad]
+        optimizer = build_optimizer(params, self.optimizer_config)
 
         return optimizer
 
@@ -559,6 +572,35 @@ class FSDPEngine(BaseEngine):
         # Apply LoRA adapters if low-rank adaptation is enabled
         if self._is_lora:
             module = self._build_lora_module(module)
+
+        if getattr(self.engine_config, "freeze_vision_encoder", False):
+            frozen_tensors = 0
+            frozen_params = 0
+            vision_prefixes = (
+                "model.visual.",
+                "visual.",
+                "vision_tower.",
+                "model.vision_tower.",
+                "vision_model.",
+                "model.vision_model.",
+                "model.vision_adapter.",
+                "vision_adapter.",
+                "model.vision_projection.",
+                "vision_projection.",
+            )
+            for _name, _param in module.named_parameters():
+                if _name.startswith(vision_prefixes):
+                    _param.requires_grad_(False)
+                    _param.grad = None
+                    frozen_tensors += 1
+                    frozen_params += _param.numel()
+            if frozen_tensors == 0:
+                raise ValueError("freeze_vision_encoder=True requested but no vision encoder parameters were found")
+            if self.rank == 0:
+                logger.info(
+                    f"Frozen vision encoder: {frozen_tensors} tensors ({frozen_params / 1e6:.2f}M params) "
+                    "with requires_grad=False"
+                )
 
         # Synchronize all distributed processes before proceeding
         torch.distributed.barrier()

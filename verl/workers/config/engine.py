@@ -315,6 +315,7 @@ class FSDPEngineConfig(EngineConfig):
     reshard_after_forward: bool = True
     fsdp_size: int = -1
     forward_prefetch: bool = False
+    model_dtype: str = "fp32"
     use_orig_params: bool = False
     mixed_precision: Optional[dict[str, Any]] = None
     ulysses_sequence_parallel_size: int = 1
@@ -327,6 +328,7 @@ class FSDPEngineConfig(EngineConfig):
     pad_to_length: bool = False
     pad_to_length_bucket: int = 1024
     batch_invariant: bool = False
+    freeze_vision_encoder: bool = False
     turbo_config: dict[str, Any] = field(default_factory=dict)
 
     def __post_init__(self):

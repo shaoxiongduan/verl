@@ -44,6 +44,9 @@ full_determinism: false
 # Whether to run the forward with vLLM's batch-invariant kernels and the vLLM sampler log-prob formula.
 batch_invariant: false
 
+# Whether to freeze vision encoder/adapter/projection parameters during training.
+freeze_vision_encoder: false
+
 # ulysses sequence parallel size
 ulysses_sequence_parallel_size: 1
 

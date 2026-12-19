@@ -57,6 +57,57 @@ def _run_dummy_visual_grid_thw(model: torch.nn.Module, inputs_embeds: torch.Tens
     return inputs_embeds
 
 
+def _run_dummy_visual_muse_glimmer(model: torch.nn.Module, inputs_embeds: torch.Tensor) -> torch.Tensor:
+    """Run a zero-weighted dummy pass through MuseGlimmer's vision tower + adapter + projection."""
+    vision_config = model.config.vision_config
+    patch_dim = vision_config.patch_temporal * 3 * vision_config.patch_size**2
+    dummy_pixels = torch.zeros((16, patch_dim), dtype=inputs_embeds.dtype, device=inputs_embeds.device)
+    dummy_grid_thw = torch.tensor([[1, 4, 4]], dtype=torch.long, device=inputs_embeds.device)
+    visual_output = model.get_image_features(dummy_pixels, dummy_grid_thw, return_dict=True)
+    pooler_output = visual_output.pooler_output
+    if isinstance(pooler_output, (tuple, list)):
+        for emb in pooler_output:
+            inputs_embeds = inputs_embeds + 0.0 * emb.mean()
+    else:
+        inputs_embeds = inputs_embeds + 0.0 * pooler_output.mean()
+    return inputs_embeds
+
+
+def _patch_muse_glimmer_ij_pos_encoding(hf_mod) -> None:
+    """Respect ``vision_config.use_ij_pos_encoding`` (Muse-Glimmer 1.5+) in HF ViT patch embedder.
+
+    Muse-Glimmer 1.0 samples the 2D position table with ``indexing="xy"`` (swapping H/W via
+    ``grid_thw[:, [0, 2, 1]]``). Muse-Glimmer 1.5 sets ``use_ij_pos_encoding=True`` and uses
+    row-major ``indexing="ij"`` (passing ``grid_thw`` directly without swapping H/W). Older
+    Transformers releases hardcode the v1.0 swap; this patch preserves v1.0 behavior when the
+    flag is absent/False and fixes non-square image embeddings for v1.5+.
+    """
+    embedder_cls = getattr(hf_mod, "MuseGlimmerVisionPatchEmbedder", None)
+    if embedder_cls is None or getattr(embedder_cls.forward, "_verl_ij_pos_patched", False):
+        return
+
+    original_forward = embedder_cls.forward
+    try:
+        import inspect
+
+        if "use_ij_pos_encoding" in inspect.getsource(original_forward):
+            return
+    except (OSError, TypeError):
+        pass
+
+    @wraps(original_forward)
+    def wrapped_forward(self, pixel_values: torch.Tensor, grid_thw: Optional[torch.LongTensor] = None, **kwargs):
+        if not getattr(self.config, "use_ij_pos_encoding", False) or grid_thw is None:
+            return original_forward(self, pixel_values, grid_thw=grid_thw, **kwargs)
+        # Swap H and W before delegating so the original `grid_thw[:, [0, 2, 1]]` restores
+        # canonical `(T, H, W)` (`indexing="ij"`) order without duplicating interpolation logic.
+        return original_forward(self, pixel_values, grid_thw=grid_thw[:, [0, 2, 1]], **kwargs)
+
+    wrapped_forward._verl_ij_pos_patched = True
+    embedder_cls.forward = wrapped_forward
+    print("Monkey patch MuseGlimmerVisionPatchEmbedder.forward for use_ij_pos_encoding.")
+
+
 @dataclass(frozen=True)
 class VLMModelSpec:
     """Registration entry for a HF v5 VLM family requiring mixed-batch FSDP / SP patches."""
@@ -85,6 +136,12 @@ VLM_MODEL_SPECS: dict[str, VLMModelSpec] = {
     ),
     "glm4v": VLMModelSpec("transformers.models.glm4v.modeling_glm4v", "Glm4vModel", "Glm4vTextModel"),
     "glm4v_moe": VLMModelSpec("transformers.models.glm4v_moe.modeling_glm4v_moe", "Glm4vMoeModel", "Glm4vMoeTextModel"),
+    "muse_glimmer": VLMModelSpec(
+        "transformers.models.muse_glimmer.modeling_muse_glimmer",
+        "MuseGlimmerModel",
+        "MuseGlimmerTextModel",
+        dummy_visual_fn=_run_dummy_visual_muse_glimmer,
+    ),
 }
 
 
@@ -202,6 +259,8 @@ def patch_vlm_model(model_type: str, ulysses_sp_size: int = 1) -> None:
         return
 
     hf_mod = import_module(spec.module_path)
+    if model_type == "muse_glimmer":
+        _patch_muse_glimmer_ij_pos_encoding(hf_mod)
     patch_vlm_mixed_batch_forward(getattr(hf_mod, spec.base_model_cls), dummy_visual_fn=spec.dummy_visual_fn)
     if ulysses_sp_size > 1:
         from verl.workers.engine.fsdp.models.ulysses import patch_vlm_for_ulysses_input_slicing
