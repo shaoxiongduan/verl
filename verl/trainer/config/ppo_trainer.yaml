@@ -159,6 +159,13 @@ algorithm:
     # Balances positive & negative token gradient mass to exact 50/50 under token-mean when FAILs are longer than PASSes
     length_weighted_baseline: False
 
+    # PEAR-Go TAR safety clip: clamp passing rollouts' advantages at 0 (adv_pass = max(0, adv_pass))
+    # so heavily discounted long passes are never pushed negative (0 sign flips forever)
+    clip_pass_advantage_zero: False
+
+    # After clip_pass_advantage_zero, rescale negative advantages per group so pos/neg token mass stays exact 50/50
+    rebalance_pos_neg_token_mass: False
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 

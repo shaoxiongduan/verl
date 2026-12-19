@@ -349,6 +349,8 @@ def compute_grpo_outcome_advantage(
     exclude_cut_passes = bool(_cfg_get(length_ctrl, "exclude_cut_passes", False))
     enable_group_rel = bool(_cfg_get(length_ctrl, "enable_group_rel_shaping", False))
     length_weighted_baseline = bool(_cfg_get(length_ctrl, "length_weighted_baseline", False))
+    clip_pass_adv_zero = bool(_cfg_get(length_ctrl, "clip_pass_advantage_zero", False))
+    rebalance_pos_neg = bool(_cfg_get(length_ctrl, "rebalance_pos_neg_token_mass", False))
     use_length_ctrl = exclude_cut_passes or enable_group_rel
 
     scores = token_level_rewards.sum(dim=-1).clone()
@@ -360,19 +362,20 @@ def compute_grpo_outcome_advantage(
             id2indices[index[i]].append(i)
 
         excluded = [False] * bsz
+        ntb = non_tensor_batch or {}
+        raw_reward_arr = ntb.get("raw_reward", None)
+        cut_pass_thresh = float(_cfg_get(length_ctrl, "cut_pass_reward_threshold", 0.5))
+        raw_rewards = [
+            float(raw_reward_arr[i])
+            if (raw_reward_arr is not None and raw_reward_arr[i] is not None)
+            else float(scores[i].item())
+            for i in range(bsz)
+        ]
 
         if use_length_ctrl:
-            ntb = non_tensor_batch or {}
-            raw_reward_arr = ntb.get("raw_reward", None)
             cut_stop_arr = ntb.get("is_rl_cut_stop", None)
             out_tok_arr = ntb.get("assistant_out_tokens", None)
 
-            raw_rewards = [
-                float(raw_reward_arr[i])
-                if (raw_reward_arr is not None and raw_reward_arr[i] is not None)
-                else float(scores[i].item())
-                for i in range(bsz)
-            ]
             is_rl_cut_stop = [
                 bool(cut_stop_arr[i]) if (cut_stop_arr is not None and cut_stop_arr[i] is not None) else False
                 for i in range(bsz)
@@ -384,7 +387,6 @@ def compute_grpo_outcome_advantage(
                 for i in range(bsz)
             ]
 
-            cut_pass_thresh = float(_cfg_get(length_ctrl, "cut_pass_reward_threshold", 0.5))
             cut_pass_excluded_count = 0
             cut_fail_count = 0
             for i in range(bsz):
@@ -517,6 +519,35 @@ def compute_grpo_outcome_advantage(
         else:
             raise ValueError(f"Unsupported adv_norm_mode: {adv_norm_mode!r}")
 
+        pass_adv_clipped_zero_count = 0
+        pass_adv_total_count = 0
+        if clip_pass_adv_zero:
+            for i in range(bsz):
+                if not excluded[i] and raw_rewards[i] > cut_pass_thresh:
+                    pass_adv_total_count += 1
+                    if float(adv[i].item()) < 0.0:
+                        adv[i] = 0.0
+                        pass_adv_clipped_zero_count += 1
+
+        if rebalance_pos_neg:
+            for group_idxs in id2indices.values():
+                valid_idxs = [i for i in group_idxs if not excluded[i]]
+                pos_m = sum(
+                    float(seq_lengths[i].item() * adv[i].item())
+                    for i in valid_idxs
+                    if float(adv[i].item()) > 0.0
+                )
+                neg_m = sum(
+                    float(seq_lengths[i].item() * (-adv[i].item()))
+                    for i in valid_idxs
+                    if float(adv[i].item()) < 0.0
+                )
+                if pos_m > 0.0 and neg_m > 0.0:
+                    scale = pos_m / neg_m
+                    for i in valid_idxs:
+                        if float(adv[i].item()) < 0.0:
+                            adv[i] = adv[i] * scale
+
         effective_mask = response_mask
         if any(excluded):
             effective_mask = response_mask.clone()
@@ -524,7 +555,7 @@ def compute_grpo_outcome_advantage(
             effective_mask[excluded_t] = 0
         advantages = adv.unsqueeze(-1) * effective_mask
 
-        if metrics_out is not None and (use_length_ctrl or length_weighted_baseline):
+        if metrics_out is not None and (use_length_ctrl or length_weighted_baseline or clip_pass_adv_zero or rebalance_pos_neg):
             eff_lens = effective_mask.sum(dim=-1).to(dtype=scores.dtype)
             abs_tok_mass = (adv.abs() * eff_lens).sum().item()
             neg_tok_mass = (adv.clamp(max=0.0).abs() * eff_lens).sum().item()
@@ -532,6 +563,11 @@ def compute_grpo_outcome_advantage(
             metrics_out["training/length_ctrl/neg_token_adv_mass_frac"] = (
                 float(neg_tok_mass / abs_tok_mass) if abs_tok_mass > 0.0 else 0.5
             )
+            if clip_pass_adv_zero:
+                metrics_out["training/length_ctrl/pass_adv_clipped_zero_count"] = float(pass_adv_clipped_zero_count)
+                metrics_out["training/length_ctrl/pass_adv_clipped_zero_frac"] = (
+                    float(pass_adv_clipped_zero_count / pass_adv_total_count) if pass_adv_total_count > 0 else 0.0
+                )
 
     return advantages, advantages
 

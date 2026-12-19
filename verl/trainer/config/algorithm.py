@@ -78,6 +78,8 @@ class LengthControlConfig(BaseConfig):
     min_pass_reward: float = 0.60
     toggle_period_steps: int = 0
     length_weighted_baseline: bool = False
+    clip_pass_advantage_zero: bool = False
+    rebalance_pos_neg_token_mass: bool = False
 
     def __post_init__(self):
         if not (0.0 <= self.sr_gate_threshold <= 1.0):

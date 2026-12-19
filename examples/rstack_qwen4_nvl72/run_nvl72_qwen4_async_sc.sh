@@ -136,6 +136,8 @@ GROUP_REL_SPREAD_FLOOR="${GROUP_REL_SPREAD_FLOOR:-8000}"
 MIN_PASS_REWARD="${MIN_PASS_REWARD:-0.60}"
 TOGGLE_PERIOD_STEPS="${TOGGLE_PERIOD_STEPS:-0}"
 LENGTH_WEIGHTED_BASELINE="${LENGTH_WEIGHTED_BASELINE:-False}"
+CLIP_PASS_ADVANTAGE_ZERO="${CLIP_PASS_ADVANTAGE_ZERO:-False}"
+REBALANCE_POS_NEG_TOKEN_MASS="${REBALANCE_POS_NEG_TOKEN_MASS:-False}"
 RESUME_MODE="${RESUME_MODE:-disable}"
 RESUME_FROM_PATH="${RESUME_FROM_PATH:-}"
 
@@ -362,6 +364,8 @@ HYDRA_ARGS=(
   algorithm.length_control.min_pass_reward="$MIN_PASS_REWARD"
   algorithm.length_control.toggle_period_steps="$TOGGLE_PERIOD_STEPS"
   algorithm.length_control.length_weighted_baseline="$LENGTH_WEIGHTED_BASELINE"
+  algorithm.length_control.clip_pass_advantage_zero="$CLIP_PASS_ADVANTAGE_ZERO"
+  algorithm.length_control.rebalance_pos_neg_token_mass="$REBALANCE_POS_NEG_TOKEN_MASS"
   algorithm.filter_groups.enable="$FILTER_GROUPS"
   algorithm.filter_groups.metric="$FILTER_GROUPS_METRIC"
   algorithm.filter_groups.max_num_gen_batches=0
