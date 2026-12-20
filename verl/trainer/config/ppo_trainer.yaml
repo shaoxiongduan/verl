@@ -190,6 +190,10 @@ algorithm:
     adv_ep_len_percentile: 15.0
     adv_turn_thresh: 1200.0
     adv_turn_scale: 0.0
+    # Optional soft turn-count cap to prevent micro-turn fragmentation (0.0 = disabled):
+    # w_ep /= (1 + max(0, n_turns - adv_max_turns_cap) / adv_max_turns_scale)
+    adv_max_turns_cap: 32.0
+    adv_max_turns_scale: 0.0
 
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:

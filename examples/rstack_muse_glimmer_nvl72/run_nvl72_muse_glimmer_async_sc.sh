@@ -131,6 +131,8 @@ ADV_EP_LEN_ALPHA="${ADV_EP_LEN_ALPHA:-0.0}"
 ADV_EP_LEN_PERCENTILE="${ADV_EP_LEN_PERCENTILE:-15.0}"
 ADV_TURN_THRESH="${ADV_TURN_THRESH:-1200.0}"
 ADV_TURN_SCALE="${ADV_TURN_SCALE:-0.0}"
+ADV_MAX_TURNS_CAP="${ADV_MAX_TURNS_CAP:-32.0}"
+ADV_MAX_TURNS_SCALE="${ADV_MAX_TURNS_SCALE:-0.0}"
 RESUME_MODE="${RESUME_MODE:-disable}"
 RESUME_FROM_PATH="${RESUME_FROM_PATH:-}"
 
@@ -332,6 +334,8 @@ HYDRA_ARGS=(
   algorithm.length_control.adv_ep_len_percentile="$ADV_EP_LEN_PERCENTILE"
   algorithm.length_control.adv_turn_thresh="$ADV_TURN_THRESH"
   algorithm.length_control.adv_turn_scale="$ADV_TURN_SCALE"
+  algorithm.length_control.adv_max_turns_cap="$ADV_MAX_TURNS_CAP"
+  algorithm.length_control.adv_max_turns_scale="$ADV_MAX_TURNS_SCALE"
   algorithm.filter_groups.enable="$FILTER_GROUPS"
   algorithm.filter_groups.metric="$FILTER_GROUPS_METRIC"
   algorithm.filter_groups.max_num_gen_batches=0

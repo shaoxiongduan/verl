@@ -363,6 +363,8 @@ def compute_grpo_outcome_advantage(
     adv_ep_len_percentile = float(_cfg_get(length_ctrl, "adv_ep_len_percentile", 15.0))
     adv_turn_thresh = float(_cfg_get(length_ctrl, "adv_turn_thresh", 1200.0))
     adv_turn_scale = float(_cfg_get(length_ctrl, "adv_turn_scale", 0.0))
+    adv_max_turns_cap = float(_cfg_get(length_ctrl, "adv_max_turns_cap", 32.0))
+    adv_max_turns_scale = float(_cfg_get(length_ctrl, "adv_max_turns_scale", 0.0))
     use_length_ctrl = (
         exclude_cut_passes
         or enable_group_rel
@@ -372,6 +374,7 @@ def compute_grpo_outcome_advantage(
         or (adv_mean_excess_scale > 0.0)
         or (adv_ep_len_alpha > 0.0)
         or (adv_turn_scale > 0.0)
+        or (adv_max_turns_scale > 0.0)
     )
 
     scores = token_level_rewards.sum(dim=-1).clone()
@@ -656,7 +659,7 @@ def compute_grpo_outcome_advantage(
                     adv_w_vals.append(float(w_i))
                     adv_w_mean_ex_vals.append(float(mean_ex))
 
-        adv_2d_active = adv_ep_len_alpha > 0.0 or adv_turn_scale > 0.0
+        adv_2d_active = adv_ep_len_alpha > 0.0 or adv_turn_scale > 0.0 or adv_max_turns_scale > 0.0
         adv_w_batch_rescale = 1.0
         adv_w_ep_vals: list[float] = []
         adv_w_turn_tok_num = 0.0
@@ -685,13 +688,19 @@ def compute_grpo_outcome_advantage(
                 L_i = max(1.0, float(seq_lengths[i].item()))
                 adv_w_2d_raw_pos_mass += L_i * float(adv[i].item())
                 w_ep = min(1.0, (L_ref / L_i) ** adv_ep_len_alpha) if adv_ep_len_alpha > 0.0 else 1.0
-                adv_w_ep_vals.append(float(w_ep))
-                if adv_turn_scale > 0.0:
+                starts: list[int] = []
+                ends: list[int] = []
+                if adv_turn_scale > 0.0 or adv_max_turns_scale > 0.0:
                     m = (effective_mask[i] > 0).to(dtype=torch.int8)
                     padded = torch.nn.functional.pad(m, (1, 1), value=0)
                     diffs = padded[1:] - padded[:-1]
                     starts = torch.nonzero(diffs == 1, as_tuple=False).flatten().tolist()
                     ends = torch.nonzero(diffs == -1, as_tuple=False).flatten().tolist()
+                    if adv_max_turns_scale > 0.0:
+                        n_turns_i = float(len(starts))
+                        w_ep = w_ep / (1.0 + max(0.0, n_turns_i - adv_max_turns_cap) / adv_max_turns_scale)
+                adv_w_ep_vals.append(float(w_ep))
+                if adv_turn_scale > 0.0:
                     for s_idx, e_idx in zip(starts, ends, strict=True):
                         t_k = float(e_idx - s_idx)
                         w_turn = 1.0 / (1.0 + max(0.0, t_k - adv_turn_thresh) / adv_turn_scale)
