@@ -439,6 +439,8 @@ def compute_grpo_outcome_advantage(
                         cur_score = float(scores[i].item())
                         factor = min(1.0, (anchor_len / li) ** pass_len_power_beta)
                         new_score = cur_score * factor
+                        if min_pass_reward > 0.0:
+                            new_score = max(min(cur_score, min_pass_reward), new_score)
                         applied_pen = max(0.0, cur_score - new_score)
                         scores[i] = new_score
                         clean_pass_penalties.append(applied_pen)
