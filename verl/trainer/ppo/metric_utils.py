@@ -1005,8 +1005,8 @@ def process_validation_metrics(
 
             for var_name, var_vals in var2vals.items():
                 var_vals = [value for value in var_vals if value is not None]
-                # skip empty or string values
-                if not var_vals or isinstance(var_vals[0], str):
+                # skip empty, string, or non-scalar sequence/mapping values
+                if not var_vals or isinstance(var_vals[0], (str, bytes, list, tuple, dict, np.ndarray)):
                     continue
                 has_pred = (
                     pred_vals is not None
