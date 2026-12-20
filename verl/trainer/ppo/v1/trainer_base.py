@@ -1747,6 +1747,8 @@ class PPOTrainer(ABC):
                 or float(length_ctrl_cfg.get("turn_spike_max_penalty", 0.0)) > 0.0
                 or float(length_ctrl_cfg.get("adv_tpt_beta", 0.0)) > 0.0
                 or float(length_ctrl_cfg.get("adv_mean_excess_scale", 0.0)) > 0.0
+                or float(length_ctrl_cfg.get("adv_ep_len_alpha", 0.0)) > 0.0
+                or float(length_ctrl_cfg.get("adv_turn_scale", 0.0)) > 0.0
             )
         )
         if use_length_ctrl:

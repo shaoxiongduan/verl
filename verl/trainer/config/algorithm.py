@@ -88,6 +88,10 @@ class LengthControlConfig(BaseConfig):
     adv_tpt_beta: float = 0.0
     adv_mean_excess_thresh: float = 1500.0
     adv_mean_excess_scale: float = 0.0
+    adv_ep_len_alpha: float = 0.0
+    adv_ep_len_percentile: float = 15.0
+    adv_turn_thresh: float = 1200.0
+    adv_turn_scale: float = 0.0
 
     def __post_init__(self):
         if not (0.0 <= self.sr_gate_threshold <= 1.0):
@@ -112,6 +116,14 @@ class LengthControlConfig(BaseConfig):
             raise ValueError(f"adv_mean_excess_thresh must be >= 0, got {self.adv_mean_excess_thresh}")
         if self.adv_mean_excess_scale < 0.0:
             raise ValueError(f"adv_mean_excess_scale must be >= 0, got {self.adv_mean_excess_scale}")
+        if self.adv_ep_len_alpha < 0.0:
+            raise ValueError(f"adv_ep_len_alpha must be >= 0, got {self.adv_ep_len_alpha}")
+        if not (0.0 <= self.adv_ep_len_percentile <= 100.0):
+            raise ValueError(f"adv_ep_len_percentile must be in [0, 100], got {self.adv_ep_len_percentile}")
+        if self.adv_turn_thresh < 0.0:
+            raise ValueError(f"adv_turn_thresh must be >= 0, got {self.adv_turn_thresh}")
+        if self.adv_turn_scale < 0.0:
+            raise ValueError(f"adv_turn_scale must be >= 0, got {self.adv_turn_scale}")
 
 
 @dataclass

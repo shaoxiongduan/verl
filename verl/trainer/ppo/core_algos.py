@@ -359,6 +359,10 @@ def compute_grpo_outcome_advantage(
     adv_tpt_beta = float(_cfg_get(length_ctrl, "adv_tpt_beta", 0.0))
     adv_mean_excess_thresh = float(_cfg_get(length_ctrl, "adv_mean_excess_thresh", 1500.0))
     adv_mean_excess_scale = float(_cfg_get(length_ctrl, "adv_mean_excess_scale", 0.0))
+    adv_ep_len_alpha = float(_cfg_get(length_ctrl, "adv_ep_len_alpha", 0.0))
+    adv_ep_len_percentile = float(_cfg_get(length_ctrl, "adv_ep_len_percentile", 15.0))
+    adv_turn_thresh = float(_cfg_get(length_ctrl, "adv_turn_thresh", 1200.0))
+    adv_turn_scale = float(_cfg_get(length_ctrl, "adv_turn_scale", 0.0))
     use_length_ctrl = (
         exclude_cut_passes
         or enable_group_rel
@@ -366,6 +370,8 @@ def compute_grpo_outcome_advantage(
         or (turn_spike_max_penalty > 0.0)
         or (adv_tpt_beta > 0.0)
         or (adv_mean_excess_scale > 0.0)
+        or (adv_ep_len_alpha > 0.0)
+        or (adv_turn_scale > 0.0)
     )
 
     scores = token_level_rewards.sum(dim=-1).clone()
@@ -650,47 +656,111 @@ def compute_grpo_outcome_advantage(
                     adv_w_vals.append(float(w_i))
                     adv_w_mean_ex_vals.append(float(mean_ex))
 
-        if rebalance_pos_neg:
-            for group_idxs in id2indices.values():
-                valid_idxs = [i for i in group_idxs if not excluded[i]]
-                pos_m = sum(
-                    float(seq_lengths[i].item() * adv[i].item())
-                    for i in valid_idxs
-                    if float(adv[i].item()) > 0.0
-                )
-                neg_m = sum(
-                    float(seq_lengths[i].item() * (-adv[i].item()))
-                    for i in valid_idxs
-                    if float(adv[i].item()) < 0.0
-                )
-                if pos_m > 0.0 and neg_m > 0.0:
-                    scale = pos_m / neg_m
-                    for i in valid_idxs:
-                        if float(adv[i].item()) < 0.0:
-                            adv[i] = adv[i] * scale
-
+        adv_2d_active = adv_ep_len_alpha > 0.0 or adv_turn_scale > 0.0
         adv_w_batch_rescale = 1.0
-        if adv_w_active and adv_w_raw_pos_mass > 0.0:
-            new_pos_mass = sum(
-                float(seq_lengths[i].item() * adv[i].item())
-                for i in range(bsz)
-                if not excluded[i] and float(adv[i].item()) > 0.0
-            )
-            if new_pos_mass > 0.0:
-                adv_w_batch_rescale = min(2.0, adv_w_raw_pos_mass / new_pos_mass)
-                adv = adv * adv_w_batch_rescale
+        adv_w_ep_vals: list[float] = []
+        adv_w_turn_tok_num = 0.0
+        adv_w_turn_tok_den = 0.0
+        adv_w_ge2k_pos_mass = 0.0
+        adv_w_tot_pos_mass = 0.0
+        adv_w_2d_raw_pos_mass = 0.0
 
         effective_mask = response_mask
         if any(excluded):
             effective_mask = response_mask.clone()
             excluded_t = torch.tensor(excluded, device=response_mask.device, dtype=torch.bool)
             effective_mask[excluded_t] = 0
-        advantages = adv.unsqueeze(-1) * effective_mask
+
+        if adv_2d_active:
+            advantages = adv.unsqueeze(-1) * effective_mask
+            pos_pass_lens = [
+                max(1.0, float(seq_lengths[i].item()))
+                for i in range(bsz)
+                if not excluded[i] and raw_rewards[i] > cut_pass_thresh and float(adv[i].item()) > 0.0
+            ]
+            L_ref = float(np.percentile(pos_pass_lens, adv_ep_len_percentile, method="linear")) if pos_pass_lens else 1.0
+            for i in range(bsz):
+                if excluded[i] or raw_rewards[i] <= cut_pass_thresh or float(adv[i].item()) <= 0.0:
+                    continue
+                L_i = max(1.0, float(seq_lengths[i].item()))
+                adv_w_2d_raw_pos_mass += L_i * float(adv[i].item())
+                w_ep = min(1.0, (L_ref / L_i) ** adv_ep_len_alpha) if adv_ep_len_alpha > 0.0 else 1.0
+                adv_w_ep_vals.append(float(w_ep))
+                if adv_turn_scale > 0.0:
+                    m = (effective_mask[i] > 0).to(dtype=torch.int8)
+                    padded = torch.nn.functional.pad(m, (1, 1), value=0)
+                    diffs = padded[1:] - padded[:-1]
+                    starts = torch.nonzero(diffs == 1, as_tuple=False).flatten().tolist()
+                    ends = torch.nonzero(diffs == -1, as_tuple=False).flatten().tolist()
+                    for s_idx, e_idx in zip(starts, ends, strict=True):
+                        t_k = float(e_idx - s_idx)
+                        w_turn = 1.0 / (1.0 + max(0.0, t_k - adv_turn_thresh) / adv_turn_scale)
+                        w_tot = w_ep * w_turn
+                        advantages[i, s_idx:e_idx] = advantages[i, s_idx:e_idx] * w_tot
+                        adv_w_turn_tok_num += t_k * w_turn
+                        adv_w_turn_tok_den += t_k
+                        span_mass = t_k * float(adv[i].item()) * w_tot
+                        adv_w_tot_pos_mass += span_mass
+                        if t_k >= 2000.0:
+                            adv_w_ge2k_pos_mass += span_mass
+                else:
+                    advantages[i] = advantages[i] * w_ep
+                    adv_w_turn_tok_num += L_i
+                    adv_w_turn_tok_den += L_i
+                    adv_w_tot_pos_mass += L_i * float(adv[i].item()) * w_ep
+
+            if rebalance_pos_neg:
+                for group_idxs in id2indices.values():
+                    valid_idxs = [i for i in group_idxs if not excluded[i]]
+                    pos_m = sum(
+                        float(advantages[i].clamp(min=0.0).sum().item())
+                        for i in valid_idxs
+                    )
+                    neg_m = sum(
+                        float((-advantages[i].clamp(max=0.0)).sum().item())
+                        for i in valid_idxs
+                    )
+                    if pos_m > 0.0 and neg_m > 0.0:
+                        scale = pos_m / neg_m
+                        for i in valid_idxs:
+                            if float(adv[i].item()) < 0.0:
+                                advantages[i] = advantages[i] * scale
+        else:
+            if rebalance_pos_neg:
+                for group_idxs in id2indices.values():
+                    valid_idxs = [i for i in group_idxs if not excluded[i]]
+                    pos_m = sum(
+                        float(seq_lengths[i].item() * adv[i].item())
+                        for i in valid_idxs
+                        if float(adv[i].item()) > 0.0
+                    )
+                    neg_m = sum(
+                        float(seq_lengths[i].item() * (-adv[i].item()))
+                        for i in valid_idxs
+                        if float(adv[i].item()) < 0.0
+                    )
+                    if pos_m > 0.0 and neg_m > 0.0:
+                        scale = pos_m / neg_m
+                        for i in valid_idxs:
+                            if float(adv[i].item()) < 0.0:
+                                adv[i] = adv[i] * scale
+
+            adv_w_batch_rescale = 1.0
+            if adv_w_active and adv_w_raw_pos_mass > 0.0:
+                new_pos_mass = sum(
+                    float(seq_lengths[i].item() * adv[i].item())
+                    for i in range(bsz)
+                    if not excluded[i] and float(adv[i].item()) > 0.0
+                )
+                if new_pos_mass > 0.0:
+                    adv_w_batch_rescale = min(2.0, adv_w_raw_pos_mass / new_pos_mass)
+                    adv = adv * adv_w_batch_rescale
+
+            advantages = adv.unsqueeze(-1) * effective_mask
 
         if metrics_out is not None and (use_length_ctrl or length_weighted_baseline or clip_pass_adv_zero or rebalance_pos_neg):
-            eff_lens = effective_mask.sum(dim=-1).to(dtype=scores.dtype)
-            abs_tok_mass = (adv.abs() * eff_lens).sum().item()
-            neg_tok_mass = (adv.clamp(max=0.0).abs() * eff_lens).sum().item()
+            abs_tok_mass = advantages.abs().sum().item()
+            neg_tok_mass = advantages.clamp(max=0.0).abs().sum().item()
             metrics_out["training/length_ctrl/opo_baseline_active"] = 1.0 if length_weighted_baseline else 0.0
             metrics_out["training/length_ctrl/neg_token_adv_mass_frac"] = (
                 float(neg_tok_mass / abs_tok_mass) if abs_tok_mass > 0.0 else 0.5
@@ -708,6 +778,19 @@ def compute_grpo_outcome_advantage(
                     float(np.mean(adv_w_mean_ex_vals)) if adv_w_mean_ex_vals else 0.0
                 )
                 metrics_out["training/length_ctrl/adv_w_batch_rescale"] = float(adv_w_batch_rescale)
+            if adv_2d_active:
+                metrics_out["training/length_ctrl/adv_w_ep_mean"] = (
+                    float(np.mean(adv_w_ep_vals)) if adv_w_ep_vals else 1.0
+                )
+                metrics_out["training/length_ctrl/adv_w_turn_tok_mean"] = (
+                    float(adv_w_turn_tok_num / adv_w_turn_tok_den) if adv_w_turn_tok_den > 0.0 else 1.0
+                )
+                metrics_out["training/length_ctrl/adv_w_ge2k_pos_mass_frac"] = (
+                    float(adv_w_ge2k_pos_mass / adv_w_tot_pos_mass) if adv_w_tot_pos_mass > 0.0 else 0.0
+                )
+                metrics_out["training/length_ctrl/adv_w_pos_mass_ratio"] = (
+                    float(adv_w_tot_pos_mass / adv_w_2d_raw_pos_mass) if adv_w_2d_raw_pos_mass > 0.0 else 1.0
+                )
 
     return advantages, advantages
 

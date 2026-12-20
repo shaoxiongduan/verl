@@ -183,6 +183,13 @@ algorithm:
     adv_tpt_beta: 0.0
     adv_mean_excess_thresh: 1500.0
     adv_mean_excess_scale: 0.0
+    # Zero-Goodhart 2D post-centering positive reweighting (0.0 = disabled):
+    # w_{i,k} = min(1, (L_ref / L_i)^adv_ep_len_alpha) / (1 + max(0, t_{i,k} - adv_turn_thresh) / adv_turn_scale)
+    # where L_ref is batch adv_ep_len_percentile of passing assistant lengths, and NO global batch rescale.
+    adv_ep_len_alpha: 0.0
+    adv_ep_len_percentile: 15.0
+    adv_turn_thresh: 1200.0
+    adv_turn_scale: 0.0
 
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:

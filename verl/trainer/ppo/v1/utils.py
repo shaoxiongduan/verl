@@ -231,9 +231,6 @@ def compute_advantage_for_multi_trajectories(
         config=config,
         global_steps=global_steps,
     )
-    first_nnz_indices = final_data.batch["response_mask"].argmax(dim=1)
-    final_scores = final_data.batch["advantages"][torch.arange(len(final_data)), first_nnz_indices]
-
     final_excluded = final_data.meta_info.get("length_ctrl_excluded_mask", None)
     if final_excluded and any(final_excluded):
         row_excluded = [bool(final_excluded[idx]) for idx in row_to_local_index]
@@ -246,6 +243,16 @@ def compute_advantage_for_multi_trajectories(
     length_ctrl_metrics = final_data.meta_info.get("length_ctrl_metrics", None)
     if length_ctrl_metrics:
         data.meta_info["length_ctrl_metrics"] = length_ctrl_metrics
+
+    if len(final_indices) == len(data):
+        # 1-to-1 trajectory mapping: preserve full 2D per-token/per-turn advantages and returns directly.
+        inv_perm = torch.tensor(row_to_local_index, device=final_data.batch["advantages"].device, dtype=torch.long)
+        data.batch["advantages"] = final_data.batch["advantages"][inv_perm]
+        data.batch["returns"] = final_data.batch["returns"][inv_perm]
+        return data
+
+    first_nnz_indices = final_data.batch["response_mask"].argmax(dim=1)
+    final_scores = final_data.batch["advantages"][torch.arange(len(final_data)), first_nnz_indices]
 
     # scatter final scores to all rows in batch data
     scores = final_scores[row_to_local_index]
