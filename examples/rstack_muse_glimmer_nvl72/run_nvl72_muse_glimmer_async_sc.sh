@@ -48,7 +48,11 @@ ROLLOUT_NODE_LABEL="${ROLLOUT_NODE_LABEL:-rollout}"
 TP="${TP:-1}"
 SP="${SP:-4}"
 FREEZE_VISION="${FREEZE_VISION:-True}"
+USE_LIGER="${USE_LIGER:-True}"
+LIGER_KERNEL_IMPL_ROPE="${LIGER_KERNEL_IMPL_ROPE:-nvidia-triton}"
 REASONING_EFFORT="${REASONING_EFFORT:-xhigh}"
+CURRENT_DATE="${CURRENT_DATE:-2026-12-20}"
+OMP_NUM_THREADS_VAL="${OMP_NUM_THREADS_VAL:-1}"
 
 # Async & off-policy control
 PARAM_SYNC_STEP="${PARAM_SYNC_STEP:-1}"
@@ -75,7 +79,7 @@ PAD_TO_LEN="${PAD_TO_LEN:-False}"
 ATTN_IMPL="${ATTN_IMPL:-flash_attention_4}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
 DFLASH_MODEL="${DFLASH_MODEL:-/home/hal-shared/yuxuan-afd/shared/models/Muse-Glimmer-1.5-30B-assistant}"
-DFLASH_K="${DFLASH_K:-15}"
+DFLASH_K="${DFLASH_K:-8}"
 BUCKET_MB="${BUCKET_MB:-1024}"
 TQ_STORAGE_UNITS="${TQ_STORAGE_UNITS:-8}"
 
@@ -190,7 +194,8 @@ else
   export WANDB_MODE="disabled"
   LOGGER="${LOGGER:-[\"console\",\"file\",\"tensorboard\"]}"
 fi
-export OMP_NUM_THREADS=4
+export OMP_NUM_THREADS="$OMP_NUM_THREADS_VAL"
+export LIGER_KERNEL_IMPL_ROPE="$LIGER_KERNEL_IMPL_ROPE"
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
 export HYDRA_FULL_ERROR=1
@@ -325,12 +330,14 @@ HYDRA_ARGS=(
   data.return_raw_chat=True
   data.filter_overlong_prompts=False
   +data.apply_chat_template_kwargs.reasoning_effort="$REASONING_EFFORT"
+  +data.apply_chat_template_kwargs.current_date="$CURRENT_DATE"
   actor_rollout_ref.hybrid_engine=False
   actor_rollout_ref.model.path="$MODEL"
   actor_rollout_ref.model.trust_remote_code=True
   actor_rollout_ref.model.use_remove_padding=True
   actor_rollout_ref.model.enable_gradient_checkpointing=True
   actor_rollout_ref.model.enable_activation_offload="$ASYNC_ACT_OFFLOAD"
+  actor_rollout_ref.model.use_liger="$USE_LIGER"
   actor_rollout_ref.model.use_fused_kernels=True
   actor_rollout_ref.model.fused_kernel_options.impl_backend=triton
   +actor_rollout_ref.model.override_config.attn_implementation="$ATTN_IMPL"
@@ -417,7 +424,8 @@ HYDRA_ARGS=(
   "+ray_kwargs.ray_init.runtime_env.env_vars.FLASHINFER_WORKSPACE_BASE=/var/tmp/hal-shao-flashinfer"
   "+ray_kwargs.ray_init.runtime_env.env_vars.VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR=$VLLM_FLASHINFER_AUTOTUNE_CACHE_DIR"
   "+ray_kwargs.ray_init.runtime_env.env_vars.VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS=$VLLM_FLASHINFER_AUTOTUNE_SKIP_OPS"
-  "+ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS='4'"
+  "+ray_kwargs.ray_init.runtime_env.env_vars.OMP_NUM_THREADS=$OMP_NUM_THREADS_VAL"
+  "+ray_kwargs.ray_init.runtime_env.env_vars.LIGER_KERNEL_IMPL_ROPE=$LIGER_KERNEL_IMPL_ROPE"
   "+ray_kwargs.ray_init.runtime_env.env_vars.HF_HOME=/home/hal-shared/yuxuan-afd/shared/models/hf"
   "+ray_kwargs.ray_init.runtime_env.env_vars.HF_HUB_OFFLINE='1'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.RAY_AUTH_MODE=disabled"

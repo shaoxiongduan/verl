@@ -130,5 +130,16 @@ def dedup_image_tokens(prompt_ids: list[int], processor, *, preserve_image_bound
                 mask[:-1] &= ~(is_boi[:-1] & is_image[1:])
                 mask[1:] &= ~(is_eoi[1:] & is_image[:-1])
             return prompt_ids[mask].tolist()
+        case "MuseGlimmerProcessor":
+            prompt_ids = np.array(prompt_ids)
+            is_image = prompt_ids == get_processor_token_id(processor, "image")
+            mask = np.ones(len(prompt_ids), dtype=bool)
+            mask[1:] &= ~(is_image[1:] & is_image[:-1])
+            if not preserve_image_boundaries:
+                is_start = prompt_ids == get_processor_token_id(processor, "image_start")
+                is_end = prompt_ids == get_processor_token_id(processor, "image_end")
+                mask[:-1] &= ~(is_start[:-1] & is_image[1:])
+                mask[1:] &= ~(is_end[1:] & is_image[:-1])
+            return prompt_ids[mask].tolist()
         case _:
             return prompt_ids

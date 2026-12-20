@@ -83,7 +83,11 @@ def _patch_muse_glimmer_ij_pos_encoding(hf_mod) -> None:
     flag is absent/False and fixes non-square image embeddings for v1.5+.
     """
     embedder_cls = getattr(hf_mod, "MuseGlimmerVisionPatchEmbedder", None)
-    if embedder_cls is None or getattr(embedder_cls.forward, "_verl_ij_pos_patched", False):
+    if (
+        embedder_cls is None
+        or getattr(embedder_cls.forward, "_verl_ij_pos_patched", False)
+        or getattr(embedder_cls.forward, "_muse15_ij_patched", False)
+    ):
         return
 
     original_forward = embedder_cls.forward
