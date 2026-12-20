@@ -85,6 +85,9 @@ class LengthControlConfig(BaseConfig):
     turn_spike_max_penalty: float = 0.0
     turn_spike_threshold: float = 2000.0
     turn_spike_scale: float = 6000.0
+    adv_tpt_beta: float = 0.0
+    adv_mean_excess_thresh: float = 1500.0
+    adv_mean_excess_scale: float = 0.0
 
     def __post_init__(self):
         if not (0.0 <= self.sr_gate_threshold <= 1.0):
@@ -103,6 +106,12 @@ class LengthControlConfig(BaseConfig):
             raise ValueError(f"turn_spike_threshold must be >= 0, got {self.turn_spike_threshold}")
         if self.turn_spike_scale <= 0.0:
             raise ValueError(f"turn_spike_scale must be > 0, got {self.turn_spike_scale}")
+        if self.adv_tpt_beta < 0.0:
+            raise ValueError(f"adv_tpt_beta must be >= 0, got {self.adv_tpt_beta}")
+        if self.adv_mean_excess_thresh < 0.0:
+            raise ValueError(f"adv_mean_excess_thresh must be >= 0, got {self.adv_mean_excess_thresh}")
+        if self.adv_mean_excess_scale < 0.0:
+            raise ValueError(f"adv_mean_excess_scale must be >= 0, got {self.adv_mean_excess_scale}")
 
 
 @dataclass

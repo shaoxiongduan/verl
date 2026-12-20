@@ -1745,6 +1745,8 @@ class PPOTrainer(ABC):
                 or length_ctrl_cfg.get("enable_group_rel_shaping", False)
                 or float(length_ctrl_cfg.get("pass_len_power_beta", 0.0)) > 0.0
                 or float(length_ctrl_cfg.get("turn_spike_max_penalty", 0.0)) > 0.0
+                or float(length_ctrl_cfg.get("adv_tpt_beta", 0.0)) > 0.0
+                or float(length_ctrl_cfg.get("adv_mean_excess_scale", 0.0)) > 0.0
             )
         )
         if use_length_ctrl:

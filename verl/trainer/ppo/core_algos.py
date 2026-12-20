@@ -356,11 +356,16 @@ def compute_grpo_outcome_advantage(
     turn_spike_max_penalty = float(_cfg_get(length_ctrl, "turn_spike_max_penalty", 0.0))
     turn_spike_threshold = float(_cfg_get(length_ctrl, "turn_spike_threshold", 2000.0))
     turn_spike_scale = float(_cfg_get(length_ctrl, "turn_spike_scale", 6000.0))
+    adv_tpt_beta = float(_cfg_get(length_ctrl, "adv_tpt_beta", 0.0))
+    adv_mean_excess_thresh = float(_cfg_get(length_ctrl, "adv_mean_excess_thresh", 1500.0))
+    adv_mean_excess_scale = float(_cfg_get(length_ctrl, "adv_mean_excess_scale", 0.0))
     use_length_ctrl = (
         exclude_cut_passes
         or enable_group_rel
         or (pass_len_power_beta > 0.0)
         or (turn_spike_max_penalty > 0.0)
+        or (adv_tpt_beta > 0.0)
+        or (adv_mean_excess_scale > 0.0)
     )
 
     scores = token_level_rewards.sum(dim=-1).clone()
@@ -602,6 +607,49 @@ def compute_grpo_outcome_advantage(
                         adv[i] = 0.0
                         pass_adv_clipped_zero_count += 1
 
+        adv_w_vals: list[float] = []
+        adv_w_mean_ex_vals: list[float] = []
+        adv_w_raw_pos_mass = 0.0
+        adv_w_active = adv_tpt_beta > 0.0 or adv_mean_excess_scale > 0.0
+        if adv_w_active:
+            adv_w_raw_pos_mass = sum(
+                float(seq_lengths[i].item() * adv[i].item())
+                for i in range(bsz)
+                if not excluded[i] and float(adv[i].item()) > 0.0
+            )
+            for group_idxs in id2indices.values():
+                p_idxs = [
+                    i
+                    for i in group_idxs
+                    if not excluded[i] and raw_rewards[i] > cut_pass_thresh and float(adv[i].item()) > 0.0
+                ]
+                if not p_idxs:
+                    continue
+                t_lists = [
+                    _extract_turn_lengths(
+                        turn_toks_arr[i] if turn_toks_arr is not None else None,
+                        response_mask[i],
+                    )
+                    for i in p_idxs
+                ]
+                tpts = [
+                    max(1.0, (sum(tl) / len(tl)) if tl else assistant_out_tokens[i])
+                    for i, tl in zip(p_idxs, t_lists, strict=True)
+                ]
+                anchor_tpt = float(np.percentile(tpts, 25.0, method="linear"))
+                for i, tl, tpt_i in zip(p_idxs, t_lists, tpts, strict=True):
+                    w_i = (
+                        min(1.0, (anchor_tpt / tpt_i) ** adv_tpt_beta)
+                        if (adv_tpt_beta > 0.0 and len(p_idxs) >= 2)
+                        else 1.0
+                    )
+                    mean_ex = sum(max(0.0, t - adv_mean_excess_thresh) for t in tl) / max(1, len(tl))
+                    if adv_mean_excess_scale > 0.0:
+                        w_i = w_i / (1.0 + mean_ex / adv_mean_excess_scale)
+                    adv[i] = adv[i] * w_i
+                    adv_w_vals.append(float(w_i))
+                    adv_w_mean_ex_vals.append(float(mean_ex))
+
         if rebalance_pos_neg:
             for group_idxs in id2indices.values():
                 valid_idxs = [i for i in group_idxs if not excluded[i]]
@@ -620,6 +668,17 @@ def compute_grpo_outcome_advantage(
                     for i in valid_idxs:
                         if float(adv[i].item()) < 0.0:
                             adv[i] = adv[i] * scale
+
+        adv_w_batch_rescale = 1.0
+        if adv_w_active and adv_w_raw_pos_mass > 0.0:
+            new_pos_mass = sum(
+                float(seq_lengths[i].item() * adv[i].item())
+                for i in range(bsz)
+                if not excluded[i] and float(adv[i].item()) > 0.0
+            )
+            if new_pos_mass > 0.0:
+                adv_w_batch_rescale = min(2.0, adv_w_raw_pos_mass / new_pos_mass)
+                adv = adv * adv_w_batch_rescale
 
         effective_mask = response_mask
         if any(excluded):
@@ -641,6 +700,14 @@ def compute_grpo_outcome_advantage(
                 metrics_out["training/length_ctrl/pass_adv_clipped_zero_frac"] = (
                     float(pass_adv_clipped_zero_count / pass_adv_total_count) if pass_adv_total_count > 0 else 0.0
                 )
+            if adv_w_active:
+                metrics_out["training/length_ctrl/adv_w_mean"] = (
+                    float(np.mean(adv_w_vals)) if adv_w_vals else 1.0
+                )
+                metrics_out["training/length_ctrl/adv_w_mean_excess_per_turn"] = (
+                    float(np.mean(adv_w_mean_ex_vals)) if adv_w_mean_ex_vals else 0.0
+                )
+                metrics_out["training/length_ctrl/adv_w_batch_rescale"] = float(adv_w_batch_rescale)
 
     return advantages, advantages
 

@@ -177,6 +177,13 @@ algorithm:
     turn_spike_threshold: 2000.0
     turn_spike_scale: 6000.0
 
+    # Post-centering multiplicative per-turn conciseness reweighting on positive advantages (0.0 = disabled):
+    # Keeps scores pure 0/1 (clip0=0.0%, sat=0.0%) and zero tax on physical turn count (calls).
+    # w_i = min(1, (tpt_p25 / tpt_i)^adv_tpt_beta) / (1 + mean_ex_per_turn / adv_mean_excess_scale)
+    adv_tpt_beta: 0.0
+    adv_mean_excess_thresh: 1500.0
+    adv_mean_excess_scale: 0.0
+
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
 
