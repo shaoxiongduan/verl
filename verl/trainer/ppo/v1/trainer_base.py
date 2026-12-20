@@ -1743,6 +1743,8 @@ class PPOTrainer(ABC):
             and (
                 length_ctrl_cfg.get("exclude_cut_passes", False)
                 or length_ctrl_cfg.get("enable_group_rel_shaping", False)
+                or float(length_ctrl_cfg.get("pass_len_power_beta", 0.0)) > 0.0
+                or float(length_ctrl_cfg.get("turn_spike_max_penalty", 0.0)) > 0.0
             )
         )
         if use_length_ctrl:
@@ -1760,6 +1762,7 @@ class PPOTrainer(ABC):
             raw_rewards = []
             cut_stops = []
             out_tokens = []
+            turn_out_tokens_list = []
             for item in raw_extras:
                 extra = getattr(item, "data", item)
                 info = extra.get("reward_extra_info", {}) if isinstance(extra, dict) else {}
@@ -1769,12 +1772,21 @@ class PPOTrainer(ABC):
                     "assistant_out_tokens",
                     extra.get("assistant_out_tokens", extra.get("total_out_tokens")) if isinstance(extra, dict) else None,
                 )
+                turn_toks = info.get(
+                    "turn_out_tokens",
+                    extra.get("turn_out_tokens") if isinstance(extra, dict) else None,
+                )
                 raw_rewards.append(raw_r)
                 cut_stops.append(bool(is_cut))
                 out_tokens.append(out_tok)
+                turn_out_tokens_list.append(turn_toks)
             data.non_tensor_batch["raw_reward"] = np.array(raw_rewards, dtype=object)
             data.non_tensor_batch["is_rl_cut_stop"] = np.array(cut_stops, dtype=bool)
             data.non_tensor_batch["assistant_out_tokens"] = np.array(out_tokens, dtype=object)
+            turn_toks_arr = np.empty(len(turn_out_tokens_list), dtype=object)
+            for _i, _v in enumerate(turn_out_tokens_list):
+                turn_toks_arr[_i] = _v
+            data.non_tensor_batch["turn_out_tokens"] = turn_toks_arr
 
         # 1. apply kl penalty to rewards
         if self.config.algorithm.use_kl_in_reward:

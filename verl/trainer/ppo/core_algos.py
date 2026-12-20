@@ -353,7 +353,15 @@ def compute_grpo_outcome_advantage(
     rebalance_pos_neg = bool(_cfg_get(length_ctrl, "rebalance_pos_neg_token_mass", False))
     pass_len_power_beta = float(_cfg_get(length_ctrl, "pass_len_power_beta", 0.0))
     pass_len_anchor_pct = float(_cfg_get(length_ctrl, "pass_len_anchor_percentile", 25.0))
-    use_length_ctrl = exclude_cut_passes or enable_group_rel or (pass_len_power_beta > 0.0)
+    turn_spike_max_penalty = float(_cfg_get(length_ctrl, "turn_spike_max_penalty", 0.0))
+    turn_spike_threshold = float(_cfg_get(length_ctrl, "turn_spike_threshold", 2000.0))
+    turn_spike_scale = float(_cfg_get(length_ctrl, "turn_spike_scale", 6000.0))
+    use_length_ctrl = (
+        exclude_cut_passes
+        or enable_group_rel
+        or (pass_len_power_beta > 0.0)
+        or (turn_spike_max_penalty > 0.0)
+    )
 
     scores = token_level_rewards.sum(dim=-1).clone()
 
@@ -377,6 +385,24 @@ def compute_grpo_outcome_advantage(
         if use_length_ctrl:
             cut_stop_arr = ntb.get("is_rl_cut_stop", None)
             out_tok_arr = ntb.get("assistant_out_tokens", None)
+            turn_toks_arr = ntb.get("turn_out_tokens", None)
+
+            def _extract_turn_lengths(turns_item: Any, mask_row: torch.Tensor) -> list[float]:
+                if turns_item is not None and not isinstance(turns_item, (str, bytes)):
+                    try:
+                        vals = [float(t) for t in turns_item]
+                        if vals:
+                            return vals
+                    except TypeError:
+                        pass
+                m = (mask_row > 0).to(dtype=torch.int8)
+                if m.numel() == 0 or not bool(m.any().item()):
+                    return []
+                padded = torch.nn.functional.pad(m, (1, 1), value=0)
+                diffs = padded[1:] - padded[:-1]
+                starts = torch.nonzero(diffs == 1, as_tuple=False).flatten()
+                ends = torch.nonzero(diffs == -1, as_tuple=False).flatten()
+                return [float(x) for x in (ends - starts).tolist()]
 
             is_rl_cut_stop = [
                 bool(cut_stop_arr[i]) if (cut_stop_arr is not None and cut_stop_arr[i] is not None) else False
@@ -417,6 +443,8 @@ def compute_grpo_outcome_advantage(
             num_gated_groups = 0
             clean_pass_penalties: list[float] = []
             clean_pass_out_toks: list[float] = []
+            turn_spike_triggered_count = 0
+            turn_spike_excess_toks: list[float] = []
 
             for group_idxs in id2indices.values():
                 valid_idxs = [i for i in group_idxs if not excluded[i]]
@@ -439,6 +467,28 @@ def compute_grpo_outcome_advantage(
                         cur_score = float(scores[i].item())
                         factor = min(1.0, (anchor_len / li) ** pass_len_power_beta)
                         new_score = cur_score * factor
+                        if min_pass_reward > 0.0:
+                            new_score = max(min(cur_score, min_pass_reward), new_score)
+                        applied_pen = max(0.0, cur_score - new_score)
+                        scores[i] = new_score
+                        clean_pass_penalties.append(applied_pen)
+                elif turn_spike_max_penalty > 0.0 and len(clean_pass_idxs) >= 1:
+                    for i in clean_pass_idxs:
+                        turns_i = _extract_turn_lengths(
+                            turn_toks_arr[i] if turn_toks_arr is not None else None,
+                            response_mask[i],
+                        )
+                        excess_i = sum(max(0.0, t - turn_spike_threshold) for t in turns_i)
+                        if excess_i > 0.0:
+                            turn_spike_triggered_count += 1
+                        turn_spike_excess_toks.append(excess_i)
+                        raw_pen = (
+                            turn_spike_max_penalty * min(1.0, excess_i / turn_spike_scale)
+                            if turn_spike_scale > 0.0
+                            else (turn_spike_max_penalty if excess_i > 0.0 else 0.0)
+                        )
+                        cur_score = float(scores[i].item())
+                        new_score = cur_score - raw_pen
                         if min_pass_reward > 0.0:
                             new_score = max(min(cur_score, min_pass_reward), new_score)
                         applied_pen = max(0.0, cur_score - new_score)
@@ -476,6 +526,14 @@ def compute_grpo_outcome_advantage(
                             float(np.mean(clean_pass_out_toks)) if clean_pass_out_toks else 0.0
                         ),
                         "training/length_ctrl/toggle_active": 1.0 if toggle_active else 0.0,
+                        "training/length_ctrl/turn_spike_triggered_frac": (
+                            float(turn_spike_triggered_count / len(turn_spike_excess_toks))
+                            if turn_spike_excess_toks
+                            else 0.0
+                        ),
+                        "training/length_ctrl/mean_turn_spike_excess_tok": (
+                            float(np.mean(turn_spike_excess_toks)) if turn_spike_excess_toks else 0.0
+                        ),
                     }
                 )
 

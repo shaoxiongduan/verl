@@ -82,6 +82,9 @@ class LengthControlConfig(BaseConfig):
     rebalance_pos_neg_token_mass: bool = False
     pass_len_power_beta: float = 0.0
     pass_len_anchor_percentile: float = 25.0
+    turn_spike_max_penalty: float = 0.0
+    turn_spike_threshold: float = 2000.0
+    turn_spike_scale: float = 6000.0
 
     def __post_init__(self):
         if not (0.0 <= self.sr_gate_threshold <= 1.0):
@@ -94,6 +97,12 @@ class LengthControlConfig(BaseConfig):
             raise ValueError(f"group_rel_spread_floor must be >= 0, got {self.group_rel_spread_floor}")
         if self.toggle_period_steps < 0:
             raise ValueError(f"toggle_period_steps must be >= 0, got {self.toggle_period_steps}")
+        if self.turn_spike_max_penalty < 0.0:
+            raise ValueError(f"turn_spike_max_penalty must be >= 0, got {self.turn_spike_max_penalty}")
+        if self.turn_spike_threshold < 0.0:
+            raise ValueError(f"turn_spike_threshold must be >= 0, got {self.turn_spike_threshold}")
+        if self.turn_spike_scale <= 0.0:
+            raise ValueError(f"turn_spike_scale must be > 0, got {self.turn_spike_scale}")
 
 
 @dataclass
