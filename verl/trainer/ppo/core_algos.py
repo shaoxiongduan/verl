@@ -368,6 +368,11 @@ def compute_grpo_outcome_advantage(
     dapo_overlong_max_len = float(_cfg_get(length_ctrl, "dapo_overlong_max_len", 124928.0))
     dapo_overlong_buffer_len = float(_cfg_get(length_ctrl, "dapo_overlong_buffer_len", 30000.0))
     dapo_overlong_penalty_factor = float(_cfg_get(length_ctrl, "dapo_overlong_penalty_factor", 0.0))
+    mimo_len_max_penalty = float(_cfg_get(length_ctrl, "mimo_len_max_penalty", 0.0))
+    mimo_len_min_passes = int(_cfg_get(length_ctrl, "mimo_len_min_passes", 3))
+    mimo_len_anchor_percentile = float(_cfg_get(length_ctrl, "mimo_len_anchor_percentile", 25.0))
+    mimo_len_slack = float(_cfg_get(length_ctrl, "mimo_len_slack", 0.20))
+    mimo_len_scale = float(_cfg_get(length_ctrl, "mimo_len_scale", 1.00))
     use_length_ctrl = (
         exclude_cut_passes
         or enable_group_rel
@@ -379,6 +384,7 @@ def compute_grpo_outcome_advantage(
         or (adv_turn_scale > 0.0)
         or (adv_max_turns_scale > 0.0)
         or (dapo_overlong_penalty_factor > 0.0)
+        or (mimo_len_max_penalty > 0.0)
     )
 
     scores = token_level_rewards.sum(dim=-1).clone()
@@ -463,6 +469,10 @@ def compute_grpo_outcome_advantage(
             clean_pass_out_toks: list[float] = []
             turn_spike_triggered_count = 0
             turn_spike_excess_toks: list[float] = []
+            mimo_len_triggered_groups = 0
+            mimo_len_pass_penalties: list[float] = []
+            mimo_len_l_stars: list[float] = []
+            mimo_len_ratios: list[float] = []
 
             for group_idxs in id2indices.values():
                 valid_idxs = [i for i in group_idxs if not excluded[i]]
@@ -477,7 +487,33 @@ def compute_grpo_outcome_advantage(
                     and group_sr >= sr_gate_threshold
                     and len(clean_pass_idxs) >= 2
                 )
-                if pass_len_power_beta > 0.0 and len(clean_pass_idxs) >= 2:
+                if mimo_len_max_penalty > 0.0:
+                    if len(clean_pass_idxs) >= mimo_len_min_passes:
+                        pass_lengths = [assistant_out_tokens[i] for i in clean_pass_idxs]
+                        l_star = float(np.percentile(pass_lengths, mimo_len_anchor_percentile, method="linear"))
+                        if l_star > 0.0:
+                            mimo_len_triggered_groups += 1
+                            mimo_len_l_stars.append(l_star)
+                            for i in clean_pass_idxs:
+                                li = assistant_out_tokens[i]
+                                ratio = li / l_star
+                                mimo_len_ratios.append(ratio)
+                                if mimo_len_scale > 0.0:
+                                    frac = float(np.clip((ratio - (1.0 + mimo_len_slack)) / mimo_len_scale, 0.0, 1.0))
+                                else:
+                                    frac = 1.0 if ratio > (1.0 + mimo_len_slack) else 0.0
+                                raw_pen = mimo_len_max_penalty * frac
+                                cur_score = float(scores[i].item())
+                                new_score = max(0.0, cur_score - raw_pen)
+                                applied_pen = max(0.0, cur_score - new_score)
+                                scores[i] = new_score
+                                mimo_len_pass_penalties.append(applied_pen)
+                                clean_pass_penalties.append(applied_pen)
+                        else:
+                            clean_pass_penalties.extend(0.0 for _ in clean_pass_idxs)
+                    else:
+                        clean_pass_penalties.extend(0.0 for _ in clean_pass_idxs)
+                elif pass_len_power_beta > 0.0 and len(clean_pass_idxs) >= 2:
                     pass_lengths = [max(1.0, assistant_out_tokens[i]) for i in clean_pass_idxs]
                     anchor_len = float(np.percentile(pass_lengths, pass_len_anchor_pct, method="linear"))
                     for i in clean_pass_idxs:
@@ -554,20 +590,39 @@ def compute_grpo_outcome_advantage(
                         ),
                     }
                 )
+                if mimo_len_max_penalty > 0.0:
+                    metrics_out["training/length_ctrl/mimo_len_triggered_group_frac"] = (
+                        float(mimo_len_triggered_groups / num_groups) if num_groups > 0 else 0.0
+                    )
+                    metrics_out["training/length_ctrl/mimo_len_mean_pass_penalty"] = (
+                        float(np.mean(mimo_len_pass_penalties)) if mimo_len_pass_penalties else 0.0
+                    )
+                    metrics_out["training/length_ctrl/mimo_len_mean_l_star"] = (
+                        float(np.mean(mimo_len_l_stars)) if mimo_len_l_stars else 0.0
+                    )
+                    metrics_out["training/length_ctrl/mimo_len_mean_ratio"] = (
+                        float(np.mean(mimo_len_ratios)) if mimo_len_ratios else 0.0
+                    )
 
         if dapo_overlong_penalty_factor > 0.0 and dapo_overlong_buffer_len > 0.0:
             expected_len = dapo_overlong_max_len - dapo_overlong_buffer_len
             dapo_ovl_pens: list[float] = []
             dapo_ovl_triggered = 0
             for i in range(bsz):
-                nz = torch.nonzero(response_mask[i] > 0, as_tuple=False)
-                total_resp_span = float(int(nz[-1].item()) + 1) if nz.numel() > 0 else 0.0
-                exceed = total_resp_span - expected_len
+                if excluded[i] or raw_rewards[i] <= cut_pass_thresh:
+                    dapo_ovl_pens.append(0.0)
+                    continue
+                asst_len = assistant_out_tokens[i]
+                exceed = asst_len - expected_len
                 if exceed > 0.0:
                     pen = min(1.0, exceed / dapo_overlong_buffer_len) * dapo_overlong_penalty_factor
-                    scores[i] = scores[i] - pen
-                    dapo_ovl_pens.append(pen)
-                    dapo_ovl_triggered += 1
+                    cur_score = float(scores[i].item())
+                    new_score = max(0.0, cur_score - pen)
+                    applied_pen = max(0.0, cur_score - new_score)
+                    scores[i] = new_score
+                    dapo_ovl_pens.append(applied_pen)
+                    if applied_pen > 0.0:
+                        dapo_ovl_triggered += 1
                 else:
                     dapo_ovl_pens.append(0.0)
             if metrics_out is not None:

@@ -105,6 +105,33 @@ def apply_greedy_sampling_params(params: dict[str, Any]) -> None:
     params["temperature"] = 0
 
 
+def is_length_ctrl_enabled(length_ctrl_cfg: Any) -> bool:
+    """Return True if any length_control feature requiring extra_fields telemetry is enabled."""
+    if length_ctrl_cfg is None:
+        return False
+
+    def _get(key: str, default: Any) -> Any:
+        if hasattr(length_ctrl_cfg, "get"):
+            val = length_ctrl_cfg.get(key, default)
+            return default if val is None else val
+        val = getattr(length_ctrl_cfg, key, default)
+        return default if val is None else val
+
+    return bool(
+        _get("exclude_cut_passes", False)
+        or _get("enable_group_rel_shaping", False)
+        or float(_get("pass_len_power_beta", 0.0)) > 0.0
+        or float(_get("turn_spike_max_penalty", 0.0)) > 0.0
+        or float(_get("adv_tpt_beta", 0.0)) > 0.0
+        or float(_get("adv_mean_excess_scale", 0.0)) > 0.0
+        or float(_get("adv_ep_len_alpha", 0.0)) > 0.0
+        or float(_get("adv_turn_scale", 0.0)) > 0.0
+        or float(_get("adv_max_turns_scale", 0.0)) > 0.0
+        or float(_get("dapo_overlong_penalty_factor", 0.0)) > 0.0
+        or float(_get("mimo_len_max_penalty", 0.0)) > 0.0
+    )
+
+
 logger = logging.getLogger(__name__)
 logger.setLevel(os.getenv("VERL_LOGGING_LEVEL", "INFO"))
 
@@ -1738,20 +1765,7 @@ class PPOTrainer(ABC):
         if self.use_critic:
             fields.append("values")
         length_ctrl_cfg = self.config.algorithm.get("length_control", None)
-        use_length_ctrl = bool(
-            length_ctrl_cfg is not None
-            and (
-                length_ctrl_cfg.get("exclude_cut_passes", False)
-                or length_ctrl_cfg.get("enable_group_rel_shaping", False)
-                or float(length_ctrl_cfg.get("pass_len_power_beta", 0.0)) > 0.0
-                or float(length_ctrl_cfg.get("turn_spike_max_penalty", 0.0)) > 0.0
-                or float(length_ctrl_cfg.get("adv_tpt_beta", 0.0)) > 0.0
-                or float(length_ctrl_cfg.get("adv_mean_excess_scale", 0.0)) > 0.0
-                or float(length_ctrl_cfg.get("adv_ep_len_alpha", 0.0)) > 0.0
-                or float(length_ctrl_cfg.get("adv_turn_scale", 0.0)) > 0.0
-                or float(length_ctrl_cfg.get("adv_max_turns_scale", 0.0)) > 0.0
-            )
-        )
+        use_length_ctrl = is_length_ctrl_enabled(length_ctrl_cfg)
         if use_length_ctrl:
             fields.append("extra_fields")
         data = tq.kv_batch_get(keys=batch.keys, partition_id=batch.partition_id, select_fields=fields)

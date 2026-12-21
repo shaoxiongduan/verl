@@ -184,6 +184,11 @@ def _build_train_env(
         "DAPO_OVERLONG_MAX_LEN": str(cfg.get("dapo_overlong_max_len", "124928")),
         "DAPO_OVERLONG_BUFFER_LEN": str(cfg.get("dapo_overlong_buffer_len", "30000")),
         "DAPO_OVERLONG_PENALTY_FACTOR": str(cfg.get("dapo_overlong_penalty_factor", "0.0")),
+        "MIMO_LEN_MAX_PENALTY": str(cfg.get("mimo_len_max_penalty", "0.0")),
+        "MIMO_LEN_MIN_PASSES": str(cfg.get("mimo_len_min_passes", "3")),
+        "MIMO_LEN_ANCHOR_PERCENTILE": str(cfg.get("mimo_len_anchor_percentile", "25.0")),
+        "MIMO_LEN_SLACK": str(cfg.get("mimo_len_slack", "0.20")),
+        "MIMO_LEN_SCALE": str(cfg.get("mimo_len_scale", "1.00")),
         **({"MODEL": str(cfg["model"])} if cfg.get("model") else {}),
         "RESUME_MODE": str(cfg.get("resume_mode", "disable")),
         "RESUME_FROM_PATH": str(cfg.get("resume_from_path") or ""),
@@ -458,16 +463,21 @@ def main():
     ap.add_argument("--dapo-overlong-max-len", type=int, default=124928)
     ap.add_argument("--dapo-overlong-buffer-len", type=int, default=30000)
     ap.add_argument("--dapo-overlong-penalty-factor", type=float, default=0.0)
+    ap.add_argument("--mimo-len-max-penalty", type=float, default=0.0)
+    ap.add_argument("--mimo-len-min-passes", type=int, default=3)
+    ap.add_argument("--mimo-len-anchor-percentile", type=float, default=25.0)
+    ap.add_argument("--mimo-len-slack", type=float, default=0.20)
+    ap.add_argument("--mimo-len-scale", type=float, default=1.00)
     ap.add_argument("--model", default="", help="Optional MODEL path override (actor_rollout_ref.model.path)")
     ap.add_argument("--resume-mode", default="disable")
     ap.add_argument("--resume-from-path", default="")
-    ap.add_argument("--custom-sampler-path", default="")
-    ap.add_argument("--custom-sampler-name", default="")
+    ap.add_argument("--custom-sampler-path", "--sampler-path", dest="custom_sampler_path", default="")
+    ap.add_argument("--custom-sampler-name", "--sampler-name", dest="custom_sampler_name", default="")
     ap.add_argument("--sampler-difficulty-profile", default="")
     ap.add_argument("--sampler-curriculum-config", default="")
     ap.add_argument("--sampler-source-parquets", default="")
-    ap.add_argument("--custom-dataset-path", default="")
-    ap.add_argument("--custom-dataset-name", default="")
+    ap.add_argument("--custom-dataset-path", "--custom-cls-path", dest="custom_dataset_path", default="")
+    ap.add_argument("--custom-dataset-name", "--custom-cls-name", dest="custom_dataset_name", default="")
     ap.add_argument("--dry-run-hydra", action="store_true", help="Print exact Hydra overrides on CPU without touching Ray or GPUs")
     ap.add_argument("--loss-type", default="reinforce", help="bypass_mode loss_type (reinforce|ppo_clip)")
     ap.add_argument("--clip-ratio-low", type=float, default=0.2)
@@ -602,6 +612,11 @@ def main():
         "dapo_overlong_max_len": args.dapo_overlong_max_len,
         "dapo_overlong_buffer_len": args.dapo_overlong_buffer_len,
         "dapo_overlong_penalty_factor": args.dapo_overlong_penalty_factor,
+        "mimo_len_max_penalty": args.mimo_len_max_penalty,
+        "mimo_len_min_passes": args.mimo_len_min_passes,
+        "mimo_len_anchor_percentile": args.mimo_len_anchor_percentile,
+        "mimo_len_slack": args.mimo_len_slack,
+        "mimo_len_scale": args.mimo_len_scale,
         "model": args.model,
         "resume_mode": args.resume_mode,
         "resume_from_path": args.resume_from_path,

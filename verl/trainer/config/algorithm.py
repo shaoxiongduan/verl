@@ -97,6 +97,11 @@ class LengthControlConfig(BaseConfig):
     dapo_overlong_max_len: int = 124928
     dapo_overlong_buffer_len: int = 30000
     dapo_overlong_penalty_factor: float = 0.0
+    mimo_len_max_penalty: float = 0.0
+    mimo_len_min_passes: int = 3
+    mimo_len_anchor_percentile: float = 25.0
+    mimo_len_slack: float = 0.20
+    mimo_len_scale: float = 1.00
 
     def __post_init__(self):
         if not (0.0 <= self.sr_gate_threshold <= 1.0):
@@ -137,6 +142,18 @@ class LengthControlConfig(BaseConfig):
             raise ValueError(f"dapo_overlong_penalty_factor must be >= 0, got {self.dapo_overlong_penalty_factor}")
         if self.dapo_overlong_buffer_len <= 0:
             raise ValueError(f"dapo_overlong_buffer_len must be > 0, got {self.dapo_overlong_buffer_len}")
+        if self.mimo_len_max_penalty < 0.0:
+            raise ValueError(f"mimo_len_max_penalty must be >= 0, got {self.mimo_len_max_penalty}")
+        if self.mimo_len_min_passes < 1:
+            raise ValueError(f"mimo_len_min_passes must be >= 1, got {self.mimo_len_min_passes}")
+        if not (0.0 <= self.mimo_len_anchor_percentile <= 100.0):
+            raise ValueError(
+                f"mimo_len_anchor_percentile must be in [0, 100], got {self.mimo_len_anchor_percentile}"
+            )
+        if self.mimo_len_slack < 0.0:
+            raise ValueError(f"mimo_len_slack must be >= 0, got {self.mimo_len_slack}")
+        if self.mimo_len_scale <= 0.0:
+            raise ValueError(f"mimo_len_scale must be > 0, got {self.mimo_len_scale}")
 
 
 @dataclass

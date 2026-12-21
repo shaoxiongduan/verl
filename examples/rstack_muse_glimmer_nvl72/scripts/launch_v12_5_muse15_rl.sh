@@ -16,6 +16,22 @@ ROLLOUT_NODES="${MUSE15_ROLLOUT_NODES:-10.244.6.162,10.244.5.199,10.244.23.245,1
 TAG="${MUSE15_TAG:-async_sc_muse15_v12_5_606t_24g_8t16r_opt_p25_opo_tokm_b32_mb32_s1_lr1e6}"
 PORT="${MUSE15_PORT:-6496}"
 
+CUSTOM_DATASET_PATH="${MUSE15_CUSTOM_DATASET_PATH:-$BASE/scripts/rstack_curriculum_sampler_v12.py}"
+CUSTOM_DATASET_NAME="${MUSE15_CUSTOM_DATASET_NAME:-HeterogeneousParquetRLHFDataset}"
+CUSTOM_SAMPLER_PATH="${MUSE15_CUSTOM_SAMPLER_PATH:-$BASE/scripts/rstack_curriculum_sampler_v12.py}"
+CUSTOM_SAMPLER_NAME="${MUSE15_CUSTOM_SAMPLER_NAME:-CurriculumStreamingDataloaderAsync}"
+SAMPLER_DIFFICULTY_PROFILE="${MUSE15_SAMPLER_DIFFICULTY_PROFILE-$DATA/v12_difficulty_profile.json}"
+SAMPLER_CURRICULUM_CONFIG="${MUSE15_SAMPLER_CURRICULUM_CONFIG-$DATA/v12_sample_mixer_curriculum_config.json}"
+
+EXCLUDE_CUT_PASSES="${MUSE15_EXCLUDE_CUT_PASSES:-False}"
+DAPO_OVERLONG_PENALTY_FACTOR="${MUSE15_DAPO_OVERLONG_PENALTY_FACTOR:-0.5}"
+MIMO_LEN_MAX_PENALTY="${MUSE15_MIMO_LEN_MAX_PENALTY:-0.0}"
+MIMO_LEN_MIN_PASSES="${MUSE15_MIMO_LEN_MIN_PASSES:-3}"
+MIMO_LEN_ANCHOR_PERCENTILE="${MUSE15_MIMO_LEN_ANCHOR_PERCENTILE:-25.0}"
+MIMO_LEN_SLACK="${MUSE15_MIMO_LEN_SLACK:-0.20}"
+MIMO_LEN_SCALE="${MUSE15_MIMO_LEN_SCALE:-1.00}"
+LR_MIN="${MUSE15_LR_MIN:-0.0}"
+
 exec "$PY" -u "$BASE/scripts/launch_async_sc_nvl72.py" \
   --trainer-nodes "$TRAINER_NODES" \
   --rollout-nodes "$ROLLOUT_NODES" \
@@ -35,7 +51,7 @@ exec "$PY" -u "$BASE/scripts/launch_async_sc_nvl72.py" \
   --n 8 --workers 32 --tq-storage-units 8 \
   --max-off-policy-threshold 4 --max-off-policy-strategy drop \
   --watermark-batches 0.75 --max-outstanding-batches 1.75 \
-  --lr 1.0e-6 --lr-scheduler constant --lr-warmup 0 --weight-decay 0.01 \
+  --lr 1.0e-6 --lr-scheduler constant --lr-min "$LR_MIN" --lr-warmup 0 --weight-decay 0.01 \
   --loss-agg-mode prompt-level --loss-type reinforce \
   --adv-norm-mode none --norm-adv-std False \
   --use-kl-loss False --freeze-vision True \
@@ -43,7 +59,7 @@ exec "$PY" -u "$BASE/scripts/launch_async_sc_nvl72.py" \
   --kv-cache-dtype auto --util 0.85 \
   --prompt-len 6144 --resp-len 124928 \
   --filter-groups True --filter-groups-metric raw_reward \
-  --exclude-cut-passes False --cut-pass-reward-threshold 0.5 \
+  --exclude-cut-passes "$EXCLUDE_CUT_PASSES" --cut-pass-reward-threshold 0.5 \
   --enable-group-rel-shaping False --sr-gate-threshold 0.625 \
   --group-rel-max-penalty 0.0 --group-rel-percentile 50.0 \
   --group-rel-spread-floor 8000 --min-pass-reward 0.70 \
@@ -66,14 +82,19 @@ exec "$PY" -u "$BASE/scripts/launch_async_sc_nvl72.py" \
   --adv-max-turns-scale 0.0 \
   --dapo-overlong-max-len 124928 \
   --dapo-overlong-buffer-len 45000 \
-  --dapo-overlong-penalty-factor 0.5 \
+  --dapo-overlong-penalty-factor "$DAPO_OVERLONG_PENALTY_FACTOR" \
+  --mimo-len-max-penalty "$MIMO_LEN_MAX_PENALTY" \
+  --mimo-len-min-passes "$MIMO_LEN_MIN_PASSES" \
+  --mimo-len-anchor-percentile "$MIMO_LEN_ANCHOR_PERCENTILE" \
+  --mimo-len-slack "$MIMO_LEN_SLACK" \
+  --mimo-len-scale "$MIMO_LEN_SCALE" \
   --resume-mode disable \
-  --custom-dataset-path "$BASE/scripts/rstack_curriculum_sampler_v12.py" \
-  --custom-dataset-name HeterogeneousParquetRLHFDataset \
-  --custom-sampler-path "$BASE/scripts/rstack_curriculum_sampler_v12.py" \
-  --custom-sampler-name CurriculumStreamingDataloaderAsync \
-  --sampler-difficulty-profile "$DATA/v12_difficulty_profile.json" \
-  --sampler-curriculum-config "$DATA/v12_sample_mixer_curriculum_config.json" \
+  --custom-dataset-path "$CUSTOM_DATASET_PATH" \
+  --custom-dataset-name "$CUSTOM_DATASET_NAME" \
+  --custom-sampler-path "$CUSTOM_SAMPLER_PATH" \
+  --custom-sampler-name "$CUSTOM_SAMPLER_NAME" \
+  --sampler-difficulty-profile "$SAMPLER_DIFFICULTY_PROFILE" \
+  --sampler-curriculum-config "$SAMPLER_CURRICULUM_CONFIG" \
   --param-offload False --optim-offload False --async-act-offload False \
   --tq-pixel-values-dtype bfloat16 \
   --save-contents "[model,optimizer,extra]" \

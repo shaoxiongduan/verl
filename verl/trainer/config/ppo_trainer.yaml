@@ -194,10 +194,18 @@ algorithm:
     # w_ep /= (1 + max(0, n_turns - adv_max_turns_cap) / adv_max_turns_scale)
     adv_max_turns_cap: 32.0
     adv_max_turns_scale: 0.0
-    # Standard DAPO soft overlong punishment on total response span [max_len - buffer_len, max_len] (0.0 = disabled):
+    # Standard DAPO soft overlong punishment on passing assistant_out_tokens [max_len - buffer_len, max_len] (0.0 = disabled):
     dapo_overlong_max_len: 124928
     dapo_overlong_buffer_len: 30000
     dapo_overlong_penalty_factor: 0.0
+    # MiMo-V2.6 §4.3.3 Eq. 4 group-relative pass-only length penalty on assistant_out_tokens (0.0 = disabled):
+    # Activates on a group iff |P_g| >= mimo_len_min_passes and L_star > 0, where L_star = percentile(P_g, anchor_pct).
+    # For i in P_g: pen = max_penalty * clip((L_i / L_star - (1 + slack)) / scale, 0, 1); fails are never touched.
+    mimo_len_max_penalty: 0.0
+    mimo_len_min_passes: 3
+    mimo_len_anchor_percentile: 25.0
+    mimo_len_slack: 0.20
+    mimo_len_scale: 1.00
 
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:

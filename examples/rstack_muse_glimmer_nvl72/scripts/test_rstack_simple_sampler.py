@@ -1,0 +1,422 @@
+#!/usr/bin/env python3
+"""Comprehensive unit test suite & 50-step simulation for `rstack_simple_sampler.py`
+and the clean 793-task dataset (`v12_6_muse15_clean793`).
+"""
+from __future__ import annotations
+
+from collections import Counter, defaultdict
+import inspect
+import json
+from pathlib import Path
+import sys
+from types import SimpleNamespace
+from unittest.mock import patch
+
+import pyarrow.parquet as pq
+import pytest
+
+SCRIPTS_DIR = Path("/home/hal-shared/yuxuan-afd/shared/code/hal-shao/scripts")
+VERL_DIR = Path("/home/hal-shared/yuxuan-afd/shared/code/hal-shao/verl_v12_muse")
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+if str(VERL_DIR) not in sys.path:
+    sys.path.insert(0, str(VERL_DIR))
+
+import rstack_simple_sampler as rss  # noqa: E402
+
+DS_793 = Path("/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_6_muse15_clean793")
+DS_606 = Path("/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_5_muse15_606tasks")
+DS_PROBE = Path("/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_5_muse15_diag_probe")
+
+
+@pytest.fixture(scope="module")
+def clean793_catalog() -> dict[str, dict]:
+    _, _, catalog = rss.load_heterogeneous_parquets([DS_793 / "train.parquet"])
+    return catalog
+
+
+@pytest.fixture(scope="module")
+def clean793_config() -> rss.SimpleSamplerConfig:
+    raw = json.loads((DS_793 / "simple_sampler_config.json").read_text(encoding="utf-8"))
+    return rss.SimpleSamplerConfig.from_dict(raw)
+
+
+# --------------------------------------------------------------------------- #
+# 1. Dataset Integrity & Arm Classification on ALL 793 Tasks
+# --------------------------------------------------------------------------- #
+
+
+def test_dataset_v12_6_clean793_integrity(clean793_catalog: dict[str, dict]) -> None:
+    manifest = json.loads((DS_793 / "dataset_manifest.json").read_text(encoding="utf-8"))
+    assert len(clean793_catalog) == 793
+    assert manifest["counts"]["train_unique_tasks"] == 793
+    assert manifest["counts"]["quarantined_tasks"] == 13
+    assert manifest["counts"]["added_agx200_tasks"] == 200
+
+    # Verify val.parquet symlink -> val_ood_149_clean.parquet
+    val_link = DS_793 / "val.parquet"
+    assert val_link.is_symlink()
+    assert val_link.resolve() == (DS_606 / "val_ood_149_clean.parquet").resolve()
+
+    # Verify all 13 quarantined tasks are absent from train.parquet
+    for qtid in manifest["quarantined_13"]:
+        assert qtid not in clean793_catalog, f"Quarantined task leaked into train.parquet: {qtid}"
+
+    # Verify all 200 probe_unseen_agx200 tasks are present with train schema
+    probe_manifest = json.loads((DS_PROBE / "probe_manifest.json").read_text(encoding="utf-8"))
+    agx200 = set(probe_manifest["tasks"]["probe_unseen_agx200"])
+    assert len(agx200) == 200
+    assert agx200.issubset(clean793_catalog.keys())
+
+    # Verify agx200 rows use rstack/robouniverse_mujoco + 8 seeds + obj_pose_rand + rgbd_realism
+    rows = pq.read_table(DS_793 / "train.parquet").to_pylist()
+    agx200_rows = [r for r in rows if r["extra_info"]["episode"]["task"] in agx200]
+    assert len(agx200_rows) == 200 * 8
+    for r in agx200_rows[:16]:
+        assert r["data_source"] == "rstack/robouniverse_mujoco"
+        opts = r["extra_info"]["episode"]["options"]
+        assert opts["budget"] == 460
+        assert isinstance(opts["obj_pose_rand"], dict)
+        assert isinstance(opts["rgbd_realism"], dict)
+
+    # Verify 0 overlap of agx200 vs val_ood_149_clean, and 0 overlap of all 793 vs heldout47
+    val_rows = pq.read_table(DS_606 / "val_ood_149_clean.parquet").to_pylist()
+    val_tasks = {r["extra_info"]["episode"]["task"].strip().lower() for r in val_rows}
+    assert not ({t.strip().lower() for t in agx200} & val_tasks)
+    heldout_tasks = {
+        r["extra_info"]["episode"]["task"].strip().lower()
+        for r in pq.read_table(DS_606 / "heldout47_ruval31_dojo16_v12_5_clean.parquet").to_pylist()
+    }
+    assert not ({t.strip().lower() for t in clean793_catalog} & heldout_tasks)
+
+
+def test_arm_classification_all_793_tasks(clean793_catalog: dict[str, dict]) -> None:
+    counts = Counter()
+    for tid, meta in clean793_catalog.items():
+        arm = rss.classify_arm(tid, meta)
+        assert arm in rss.ALL_ARMS
+        assert arm == rss.classify_arm(tid)  # deterministic from task ID alone
+        counts[arm] += 1
+
+    assert counts[rss.ARM_SINGLE] == 337
+    assert counts[rss.ARM_TWIN] == 456
+    assert sum(counts.values()) == 793
+
+    with pytest.raises(ValueError):
+        rss.classify_arm("mystery_robot_unknown_task")
+
+
+# --------------------------------------------------------------------------- #
+# 2. Static Arm Weights, Cap, & Bucket Transitions
+# --------------------------------------------------------------------------- #
+
+
+def test_static_arm_weights_and_cap(
+    clean793_catalog: dict[str, dict], clean793_config: rss.SimpleSamplerConfig
+) -> None:
+    eng = rss.SimpleSamplerEngine(clean793_catalog, config=clean793_config)
+    ws = eng.arm_weights[rss.ARM_SINGLE]
+    wt = eng.arm_weights[rss.ARM_TWIN]
+    # Weighted average across all tasks equals 1.0 when uncapped
+    mean_w = (337 * ws + 456 * wt) / 793.0
+    assert abs(mean_w - 1.0) < 1e-9
+    assert ws > wt  # smaller arm gets slight upweight
+    assert ws <= clean793_config.arm_weight_cap
+    assert wt <= clean793_config.arm_weight_cap
+
+    # Expected initial arm mass share: single ~44.7%, twin ~55.3%
+    s_share = (337 * ws) / (337 * ws + 456 * wt)
+    assert 0.44 <= s_share <= 0.46
+
+    # Extreme imbalance hits arm_weight_cap=2.5 strictly
+    skewed = [f"libero_10/{i}" for i in range(10)] + [f"agx8000__ep_{i:04d}" for i in range(1000)]
+    eng_skew = rss.SimpleSamplerEngine(skewed, config=clean793_config)
+    assert eng_skew.arm_weights[rss.ARM_SINGLE] == pytest.approx(2.5)
+    assert eng_skew.arm_weights[rss.ARM_TWIN] <= 2.5
+
+
+def test_bucket_transitions_default_and_hysteresis() -> None:
+    tasks = ["libero_10/0", "agx8000__ep_0001"]
+    eng = rss.SimpleSamplerEngine(tasks, config={"easy_enter_hits": 1, "hard_enter_hits": 1})
+    assert eng.tasks["libero_10/0"].bucket == rss.BUCKET_MIXED
+
+    # 0/8 -> hard (w=0.25)
+    assert eng.observe_group("u1", "libero_10/0", [0.0] * 8, global_step=1) == rss.BUCKET_HARD
+    assert eng.bucket_weight(eng.tasks["libero_10/0"].bucket) == pytest.approx(0.25)
+
+    # Duplicate UID is ignored (idempotent)
+    assert eng.observe_group("u1", "libero_10/0", [1.0] * 8, global_step=1) is None
+    assert eng.tasks["libero_10/0"].bucket == rss.BUCKET_HARD
+    assert eng.tasks["libero_10/0"].n_seen == 1
+
+    # 8/8 -> easy (w=0.15)
+    assert eng.observe_group("u2", "libero_10/0", [1.0] * 8, global_step=2) == rss.BUCKET_EASY
+    assert eng.bucket_weight(eng.tasks["libero_10/0"].bucket) == pytest.approx(0.15)
+
+    # 1/8..7/8 -> mixed (w=1.0)
+    assert eng.observe_group("u3", "libero_10/0", [1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], global_step=3) == rss.BUCKET_MIXED
+    assert eng.bucket_weight(eng.tasks["libero_10/0"].bucket) == pytest.approx(1.0)
+
+    # Hysteresis = 2
+    eng2 = rss.SimpleSamplerEngine(tasks, config={"easy_enter_hits": 2, "hard_enter_hits": 2})
+    assert eng2.observe_group("h1", "agx8000__ep_0001", [0.0] * 8) == rss.BUCKET_MIXED
+    assert eng2.observe_group("h2", "agx8000__ep_0001", [0.0] * 8) == rss.BUCKET_HARD
+    # Single 8/8 leaves hard -> mixed, second consecutive 8/8 -> easy
+    assert eng2.observe_group("e1", "agx8000__ep_0001", [1.0] * 8) == rss.BUCKET_MIXED
+    assert eng2.observe_group("e2", "agx8000__ep_0001", [1.0] * 8) == rss.BUCKET_EASY
+    # Single 0/8 immediately leaves easy -> mixed
+    assert eng2.observe_group("z1", "agx8000__ep_0001", [0.0] * 8) == rss.BUCKET_MIXED
+
+
+# --------------------------------------------------------------------------- #
+# 3. 50-Step Simulations: Arm Shares, Zero In-Flight Dupes, No Tiny-Pool Hammering
+# --------------------------------------------------------------------------- #
+
+
+def test_50_step_simulation_realized_shares_and_zero_inflight_dupes(
+    clean793_catalog: dict[str, dict], clean793_config: rss.SimpleSamplerConfig
+) -> None:
+    eng = rss.SimpleSamplerEngine(clean793_catalog, config=clean793_config)
+    arm_draws = Counter()
+    seen_cursors: dict[str, list[int]] = defaultdict(list)
+    active_uids: list[tuple[str, str]] = []
+    uid_seq = 0
+
+    for step in range(50):
+        eng.set_step(step)
+        # Keep ~24 groups in-flight from previous step while dispatching 32 new prompts (56 total)
+        batch = eng.sample_tasks(32)
+        assert len(batch) == 32
+        batch_tids = [t for t, _ in batch]
+        inflight_before = {t for _, t in active_uids}
+
+        # Zero duplicates within batch AND zero overlap with currently in-flight tasks!
+        assert len(set(batch_tids)) == 32
+        assert not (set(batch_tids) & inflight_before)
+
+        for tid, cursor in batch:
+            arm_draws[eng.tasks[tid].arm] += 1
+            seen_cursors[tid].append(cursor)
+            uid_seq += 1
+            uid = f"u_{uid_seq}"
+            eng.register_inflight(uid, tid, dispatch_step=step)
+            active_uids.append((uid, tid))
+
+        # Retire oldest 32 groups (leave 24 in-flight once ramped up)
+        if len(active_uids) > 24:
+            done = active_uids[:-24]
+            active_uids = active_uids[-24:]
+            for uid, tid in done:
+                eng.observe_group(uid, tid, [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0], global_step=step)
+            eng.release_inflight([uid for uid, _ in done])
+
+    total = sum(arm_draws.values())
+    assert total == 50 * 32
+    single_share = arm_draws[rss.ARM_SINGLE] / total
+    twin_share = arm_draws[rss.ARM_TWIN] / total
+    # Expect ~44.7% single_arm / ~55.3% twin_arm
+    assert 0.42 <= single_share <= 0.48, f"Unexpected single_arm share: {single_share:.4f}"
+    assert 0.52 <= twin_share <= 0.58, f"Unexpected twin_arm share: {twin_share:.4f}"
+
+    # Verify monotonic per-task seed cursors (0, 1, 2, ...)
+    for tid, cursors in seen_cursors.items():
+        assert cursors == list(range(len(cursors))), f"Non-monotonic cursors for {tid}: {cursors}"
+
+
+def test_no_tiny_pool_hammering_when_80pct_single_arm_easy(
+    clean793_catalog: dict[str, dict], clean793_config: rss.SimpleSamplerConfig
+) -> None:
+    eng = rss.SimpleSamplerEngine(clean793_catalog, config=clean793_config)
+    single_tids = sorted(t for t, e in eng.tasks.items() if e.arm == rss.ARM_SINGLE)
+    twin_tids = sorted(t for t, e in eng.tasks.items() if e.arm == rss.ARM_TWIN)
+    easy_single = set(single_tids[: int(round(0.80 * len(single_tids)))])  # 270 / 337
+    mixed_single = set(single_tids) - easy_single  # 67 / 337
+
+    for i, tid in enumerate(sorted(easy_single)):
+        eng.observe_group(f"init_easy_{i}", tid, [1.0] * 8, global_step=0)
+        assert eng.tasks[tid].bucket == rss.BUCKET_EASY
+
+    draws = Counter()
+    for step in range(50):
+        batch = eng.sample_tasks(32)
+        draws.update(tid for tid, _ in batch)
+
+    total = sum(draws.values())
+    single_total = sum(draws[t] for t in single_tids)
+    easy_total = sum(draws[t] for t in easy_single)
+    single_mixed_avg = sum(draws[t] for t in mixed_single) / len(mixed_single)
+    twin_mixed_avg = sum(draws[t] for t in twin_tids) / len(twin_tids)
+
+    # Single-arm share naturally shrinks (~20.5% theoretical) instead of hammering the 67 mixed tasks
+    assert 0.16 <= (single_total / total) <= 0.26, f"single_arm share={single_total/total:.3f}"
+    # Easy tasks still get soft rehearsal (~7.7% theoretical), NEVER permanently retired
+    assert 0.04 <= (easy_total / total) <= 0.12, f"easy share={easy_total/total:.3f}"
+    # Per-task draw rate on the 67 single_arm mixed tasks stays right near twin_arm mixed tasks
+    ratio = single_mixed_avg / twin_mixed_avg
+    assert 0.90 <= ratio <= 1.30, (
+        f"Tiny-pool hammering detected: single_mixed_avg={single_mixed_avg:.2f} vs twin_mixed_avg={twin_mixed_avg:.2f}"
+    )
+    assert max(draws[t] for t in mixed_single) <= 5
+
+
+# --------------------------------------------------------------------------- #
+# 4. Exact Serialization Roundtrip (`state_dict` / `load_state_dict` / `save_atomic`)
+# --------------------------------------------------------------------------- #
+
+
+def test_state_dict_roundtrip_bit_exact(
+    tmp_path: Path, clean793_catalog: dict[str, dict], clean793_config: rss.SimpleSamplerConfig
+) -> None:
+    eng1 = rss.SimpleSamplerEngine(clean793_catalog, config=clean793_config)
+    for step in range(15):
+        eng1.set_step(step)
+        picks = eng1.sample_tasks(32)
+        for j, (tid, _) in enumerate(picks):
+            uid = f"s{step}_p{j}"
+            eng1.register_inflight(uid, tid, dispatch_step=step)
+            if j % 3 == 0:
+                eng1.observe_group(uid, tid, [0.0] * 8, global_step=step)
+            elif j % 3 == 1:
+                eng1.observe_group(uid, tid, [1.0] * 8, global_step=step)
+            else:
+                eng1.observe_group(uid, tid, [1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0], global_step=step)
+            if step < 14:
+                eng1.release_inflight([uid])
+
+    state_file = tmp_path / "simple_sampler_state.json"
+    eng1.save_atomic(state_file, global_steps=15)
+
+    eng2 = rss.SimpleSamplerEngine(clean793_catalog, config=clean793_config)
+    eng2.load_state_dict(json.loads(state_file.read_text(encoding="utf-8")))
+
+    assert eng2.state_dict() == eng1.state_dict(global_steps=15)
+    for _ in range(20):
+        assert eng2.sample_tasks(32) == eng1.sample_tasks(32)
+
+
+# --------------------------------------------------------------------------- #
+# 5. verl Compatibility: DAPO Pre-Eviction Hook, Seed Injection, Dataset & Signatures
+# --------------------------------------------------------------------------- #
+
+
+def test_verl_interface_dapo_observation_and_seed_injection() -> None:
+    assert rss._HAS_VERL, "Expected verl_v12_muse to be importable in test environment"
+    from verl.trainer.ppo.v1.streaming_dataloader import StreamingDataloaderAsync
+
+    assert issubclass(rss.RStackSimpleSampler, StreamingDataloaderAsync)
+
+    # Verify required verl & v12 compatibility methods and __init__ signature match exactly
+    import rstack_curriculum_sampler_v12 as rcs12
+
+    init_params = list(inspect.signature(rss.RStackSimpleSampler.__init__).parameters.keys())
+    base_init_params = [
+        p
+        for p in inspect.signature(StreamingDataloaderAsync.__init__).parameters.keys()
+        if p != "_ray_trace_ctx"
+    ]
+    v12_init_params = list(inspect.signature(rcs12.CurriculumStreamingDataloaderAsync.__init__).parameters.keys())
+    assert init_params == base_init_params
+    assert init_params == v12_init_params
+
+    for method in (
+        "_build_train_dataloader",
+        "_build_rlhf_sample",
+        "_next_train_batch",
+        "_dapo_filtered_keys",
+        "materialize_sampleable",
+        "_materialize_batch",
+        "_clear_groups",
+        "save_checkpoint",
+        "load_checkpoint",
+        "get_metrics",
+        "state_dict",
+        "load_state_dict",
+        "set_step",
+    ):
+        assert callable(getattr(rss.RStackSimpleSampler, method, None)), f"Missing method {method}"
+
+    # Test HeterogeneousParquetRLHFDataset on clean793 train.parquet (max_samples=16)
+    ds = rss.HeterogeneousParquetRLHFDataset(
+        data_files=[str(DS_793 / "train.parquet")],
+        tokenizer=None,
+        config={"prompt_key": "prompt", "shuffle": False},
+        max_samples=16,
+    )
+    assert len(ds) == 16
+    sample0 = ds[0]
+    for k in ("raw_prompt", "dummy_tensor", "extra_info", "index", "tools_kwargs", "interaction_kwargs"):
+        assert k in sample0
+
+    # Test RStackSimpleSampler._build_rlhf_sample seed injection (LIBERO vs non-LIBERO)
+    dl = object.__new__(rss.RStackSimpleSampler)
+    dl.config = SimpleNamespace(data={"prompt_key": "prompt"})
+    dl._source_rows, dl._task_row_index, catalog = rss.load_heterogeneous_parquets([DS_793 / "train.parquet"])
+    dl.engine = rss.SimpleSamplerEngine(catalog)
+
+    agx_tid = next(t for t in catalog if t.startswith("agx8000__"))
+    lib_tid = next(t for t in catalog if t.startswith("libero_"))
+    lib_pool_seeds = {
+        int(dl._source_rows[si][ri]["extra_info"]["episode"]["seed"]) for si, ri in dl._task_row_index[lib_tid]
+    }
+
+    agx_s99 = dl._build_rlhf_sample(agx_tid, seed_cursor=99)
+    assert agx_s99["extra_info"]["episode"]["seed"] == 99
+    assert agx_s99["extra_info"]["episode"]["options"]["rgbd_realism_seed"] == 99
+
+    lib_s99 = dl._build_rlhf_sample(lib_tid, seed_cursor=99)
+    assert lib_s99["extra_info"]["episode"]["seed"] in lib_pool_seeds
+    assert lib_s99["extra_info"]["episode"]["options"]["rgbd_realism_seed"] == 99
+
+    # Test _dapo_filtered_keys observes 0/8 and 8/8 BEFORE DAPO evicts them!
+    from verl.trainer.ppo.v1 import tq_schema
+
+    dl.global_steps = 7
+    dl.filter_groups_metric = "raw_reward"
+    dl.finished_keys = {"train": {"uid-zero", "uid-perf", "uid-mix"}}
+    dl._dapo_classification_cache = {"train": {}}
+
+    t_zero, t_perf, t_mix = agx_tid, lib_tid, next(t for t in catalog if t.startswith("robolab__"))
+    dl.engine.register_inflight("uid-zero", t_zero, dispatch_step=6)
+    dl.engine.register_inflight("uid-perf", t_perf, dispatch_step=6)
+    dl.engine.register_inflight("uid-mix", t_mix, dispatch_step=6)
+
+    # 8 trajectories per group using real tq_schema.trajectory_key format
+    part = {}
+    traj_rewards = {}
+    for uid, rews in [
+        ("uid-zero", [0.0] * 8),
+        ("uid-perf", [1.0] * 8),
+        ("uid-mix", [1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]),
+    ]:
+        for s_idx, r in enumerate(rews):
+            k = tq_schema.trajectory_key(uid, s_idx, 0)
+            part[k] = {"uid": uid}
+            traj_rewards[k] = r
+    dl.partitions = {"train": part}
+
+    def fake_kv_batch_get(keys, partition_id, select_fields):
+        del partition_id, select_fields
+        return {
+            "rm_scores": [traj_rewards[k] for k in keys],
+            "extra_fields": [{"reward_extra_info": {"raw_reward": traj_rewards[k]}} for k in keys],
+        }
+
+    with patch.object(rss.tq, "kv_batch_get", side_effect=fake_kv_batch_get):
+        filtered_uids, filtered_counts = dl._dapo_filtered_keys("train")
+
+    assert filtered_uids == {"uid-zero", "uid-perf"}
+    assert filtered_counts == Counter({0.0: 1, 1.0: 1})
+    assert dl.engine.tasks[t_zero].bucket == rss.BUCKET_HARD
+    assert dl.engine.tasks[t_perf].bucket == rss.BUCKET_EASY
+    assert dl.engine.tasks[t_mix].bucket == rss.BUCKET_MIXED
+
+    # Test real _next_train_batch producing a collated verl TensorDict across heterogeneous rows
+    dl.gen_batch_size = 1
+    batch = dl._next_train_batch(num_prompts=8)
+    assert len(batch) == 8
+    assert "uid" in batch and "raw_prompt" in batch and "extra_info" in batch
+    metrics = dl.get_metrics()
+    assert metrics["simple_sampler/total_dispatched"] == 8.0
+    assert metrics["simple_sampler/n_hard"] == 1.0
+    assert metrics["simple_sampler/n_easy"] == 1.0
+    assert metrics["simple_sampler/n_mixed"] == 791.0

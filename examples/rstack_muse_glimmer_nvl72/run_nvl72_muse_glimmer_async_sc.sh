@@ -136,6 +136,11 @@ ADV_MAX_TURNS_SCALE="${ADV_MAX_TURNS_SCALE:-0.0}"
 DAPO_OVERLONG_MAX_LEN="${DAPO_OVERLONG_MAX_LEN:-124928}"
 DAPO_OVERLONG_BUFFER_LEN="${DAPO_OVERLONG_BUFFER_LEN:-30000}"
 DAPO_OVERLONG_PENALTY_FACTOR="${DAPO_OVERLONG_PENALTY_FACTOR:-0.0}"
+MIMO_LEN_MAX_PENALTY="${MIMO_LEN_MAX_PENALTY:-0.0}"
+MIMO_LEN_MIN_PASSES="${MIMO_LEN_MIN_PASSES:-3}"
+MIMO_LEN_ANCHOR_PERCENTILE="${MIMO_LEN_ANCHOR_PERCENTILE:-25.0}"
+MIMO_LEN_SLACK="${MIMO_LEN_SLACK:-0.20}"
+MIMO_LEN_SCALE="${MIMO_LEN_SCALE:-1.00}"
 RESUME_MODE="${RESUME_MODE:-disable}"
 RESUME_FROM_PATH="${RESUME_FROM_PATH:-}"
 
@@ -264,6 +269,18 @@ if [ -n "${ADV_NORM_MODE:-}" ]; then
   )
 fi
 
+MIN_LR_RATIO_ARGS=()
+if [ -n "${MIN_LR_RATIO:-}" ]; then
+  MIN_LR_RATIO_ARGS=(
+    "actor_rollout_ref.actor.optim.min_lr_ratio=$MIN_LR_RATIO"
+  )
+elif [ -n "${LR_MIN:-}" ]; then
+  MIN_LR_RATIO="$("$PY" -c "lr=float('$LR'); lr_min=float('$LR_MIN'); r=(lr_min / lr) if (lr > 0.0 and lr_min > 0.0) else 0.0; assert 0.0 <= r <= 1.0, f'LR_MIN ({lr_min}) must be in [0, LR={lr}]'; print(f'{r:.10g}')")"
+  MIN_LR_RATIO_ARGS=(
+    "actor_rollout_ref.actor.optim.min_lr_ratio=$MIN_LR_RATIO"
+  )
+fi
+
 CUSTOM_SAMPLER_ARGS=()
 if [ -n "${CUSTOM_SAMPLER_PATH:-}" ] && [ -n "${CUSTOM_SAMPLER_NAME:-}" ]; then
   CUSTOM_SAMPLER_ARGS+=(
@@ -342,6 +359,11 @@ HYDRA_ARGS=(
   algorithm.length_control.dapo_overlong_max_len="$DAPO_OVERLONG_MAX_LEN"
   algorithm.length_control.dapo_overlong_buffer_len="$DAPO_OVERLONG_BUFFER_LEN"
   algorithm.length_control.dapo_overlong_penalty_factor="$DAPO_OVERLONG_PENALTY_FACTOR"
+  algorithm.length_control.mimo_len_max_penalty="$MIMO_LEN_MAX_PENALTY"
+  algorithm.length_control.mimo_len_min_passes="$MIMO_LEN_MIN_PASSES"
+  algorithm.length_control.mimo_len_anchor_percentile="$MIMO_LEN_ANCHOR_PERCENTILE"
+  algorithm.length_control.mimo_len_slack="$MIMO_LEN_SLACK"
+  algorithm.length_control.mimo_len_scale="$MIMO_LEN_SCALE"
   algorithm.filter_groups.enable="$FILTER_GROUPS"
   algorithm.filter_groups.metric="$FILTER_GROUPS_METRIC"
   algorithm.filter_groups.max_num_gen_batches=0
@@ -384,6 +406,7 @@ HYDRA_ARGS=(
   actor_rollout_ref.actor.fsdp_config.use_torch_compile=False
   actor_rollout_ref.actor.optim.lr="$LR"
   actor_rollout_ref.actor.optim.lr_scheduler_type="$LR_SCHEDULER"
+  "${MIN_LR_RATIO_ARGS[@]}"
   actor_rollout_ref.actor.optim.lr_warmup_steps="$LR_WARMUP"
   actor_rollout_ref.actor.optim.weight_decay="$WEIGHT_DECAY"
   actor_rollout_ref.actor.optim.clip_grad=1.0
