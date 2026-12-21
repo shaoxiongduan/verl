@@ -21,8 +21,6 @@ Design (zero retirement, zero cooldown ladders, zero rigid family/bucket quotas)
      per epoch + shuffle, with Efraimidis-Spirakis fallback on tiny pools), avoiding
      in-flight task duplicates and advancing a per-task monotonic seed cursor.
 """
-from __future__ import annotations
-
 from collections import Counter, OrderedDict, defaultdict
 import copy
 from dataclasses import dataclass
