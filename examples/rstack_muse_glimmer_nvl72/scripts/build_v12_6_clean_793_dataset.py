@@ -69,6 +69,9 @@ QUARANTINE_13: dict[str, str] = {
     "libero_90/37": "LIBERO invisible 10cm x 10cm plate_right_region BDDL box (80% early-done fail)",
     "libero_10/6": "LIBERO invisible 10cm x 10cm plate_right_region BDDL box (88% early-done fail)",
     "libero_90/34": "LIBERO invisible 10cm x 10cm porcelain_mug_front_region BDDL box (75% early-done fail)",
+    # 2 verified _QueueConn.fileno() reset-crash agx8000 tasks (caught live in v12.6 S1-S5)
+    "agx8000__ep_2c66b75895bf97752f8b": "_QueueConn has no attribute fileno reset crash (100% episode_lost)",
+    "agx8000__ep_61a7ba9673adef9ac26b": "_QueueConn has no attribute fileno reset crash (100% episode_lost)",
 }
 
 RGBD_REALISM_TRAIN = {
