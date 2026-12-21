@@ -365,6 +365,9 @@ def compute_grpo_outcome_advantage(
     adv_turn_scale = float(_cfg_get(length_ctrl, "adv_turn_scale", 0.0))
     adv_max_turns_cap = float(_cfg_get(length_ctrl, "adv_max_turns_cap", 32.0))
     adv_max_turns_scale = float(_cfg_get(length_ctrl, "adv_max_turns_scale", 0.0))
+    dapo_overlong_max_len = float(_cfg_get(length_ctrl, "dapo_overlong_max_len", 124928.0))
+    dapo_overlong_buffer_len = float(_cfg_get(length_ctrl, "dapo_overlong_buffer_len", 30000.0))
+    dapo_overlong_penalty_factor = float(_cfg_get(length_ctrl, "dapo_overlong_penalty_factor", 0.0))
     use_length_ctrl = (
         exclude_cut_passes
         or enable_group_rel
@@ -375,6 +378,7 @@ def compute_grpo_outcome_advantage(
         or (adv_ep_len_alpha > 0.0)
         or (adv_turn_scale > 0.0)
         or (adv_max_turns_scale > 0.0)
+        or (dapo_overlong_penalty_factor > 0.0)
     )
 
     scores = token_level_rewards.sum(dim=-1).clone()
@@ -549,6 +553,29 @@ def compute_grpo_outcome_advantage(
                             float(np.mean(turn_spike_excess_toks)) if turn_spike_excess_toks else 0.0
                         ),
                     }
+                )
+
+        if dapo_overlong_penalty_factor > 0.0 and dapo_overlong_buffer_len > 0.0:
+            expected_len = dapo_overlong_max_len - dapo_overlong_buffer_len
+            dapo_ovl_pens: list[float] = []
+            dapo_ovl_triggered = 0
+            for i in range(bsz):
+                nz = torch.nonzero(response_mask[i] > 0, as_tuple=False)
+                total_resp_span = float(int(nz[-1].item()) + 1) if nz.numel() > 0 else 0.0
+                exceed = total_resp_span - expected_len
+                if exceed > 0.0:
+                    pen = min(1.0, exceed / dapo_overlong_buffer_len) * dapo_overlong_penalty_factor
+                    scores[i] = scores[i] - pen
+                    dapo_ovl_pens.append(pen)
+                    dapo_ovl_triggered += 1
+                else:
+                    dapo_ovl_pens.append(0.0)
+            if metrics_out is not None:
+                metrics_out["training/length_ctrl/dapo_overlong_triggered_frac"] = (
+                    float(dapo_ovl_triggered / bsz) if bsz > 0 else 0.0
+                )
+                metrics_out["training/length_ctrl/dapo_overlong_mean_penalty"] = (
+                    float(np.mean(dapo_ovl_pens)) if dapo_ovl_pens else 0.0
                 )
 
         if excluded_mask_out is not None:

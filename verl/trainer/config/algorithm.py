@@ -94,6 +94,9 @@ class LengthControlConfig(BaseConfig):
     adv_turn_scale: float = 0.0
     adv_max_turns_cap: float = 32.0
     adv_max_turns_scale: float = 0.0
+    dapo_overlong_max_len: int = 124928
+    dapo_overlong_buffer_len: int = 30000
+    dapo_overlong_penalty_factor: float = 0.0
 
     def __post_init__(self):
         if not (0.0 <= self.sr_gate_threshold <= 1.0):
@@ -130,6 +133,10 @@ class LengthControlConfig(BaseConfig):
             raise ValueError(f"adv_max_turns_cap must be >= 0, got {self.adv_max_turns_cap}")
         if self.adv_max_turns_scale < 0.0:
             raise ValueError(f"adv_max_turns_scale must be >= 0, got {self.adv_max_turns_scale}")
+        if self.dapo_overlong_penalty_factor < 0.0:
+            raise ValueError(f"dapo_overlong_penalty_factor must be >= 0, got {self.dapo_overlong_penalty_factor}")
+        if self.dapo_overlong_buffer_len <= 0:
+            raise ValueError(f"dapo_overlong_buffer_len must be > 0, got {self.dapo_overlong_buffer_len}")
 
 
 @dataclass

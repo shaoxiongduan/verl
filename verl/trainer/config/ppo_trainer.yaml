@@ -194,6 +194,10 @@ algorithm:
     # w_ep /= (1 + max(0, n_turns - adv_max_turns_cap) / adv_max_turns_scale)
     adv_max_turns_cap: 32.0
     adv_max_turns_scale: 0.0
+    # Standard DAPO soft overlong punishment on total response span [max_len - buffer_len, max_len] (0.0 = disabled):
+    dapo_overlong_max_len: 124928
+    dapo_overlong_buffer_len: 30000
+    dapo_overlong_penalty_factor: 0.0
 
   # Group filtering configuration used by DAPO and entropy-based sampling
   filter_groups:
