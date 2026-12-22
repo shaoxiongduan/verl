@@ -304,6 +304,7 @@ class SimpleSamplerConfig:
     hard_enter_hits: int = 1
     unwrap_seed_cursor: bool = True
     max_observed_uids: int = 4000
+    init_state_path: str | None = None
 
     @classmethod
     def from_dict(cls, data: Mapping[str, Any] | None) -> "SimpleSamplerConfig":
@@ -374,6 +375,22 @@ class SimpleSamplerEngine:
         self.inflight_uid_meta: dict[str, dict[str, Any]] = {}
         self._observed_uids: OrderedDict[str, None] = OrderedDict()
         self.counters: dict[str, int] = defaultdict(int)
+
+        if self.cfg.init_state_path:
+            init_p = Path(self.cfg.init_state_path)
+            if not init_p.is_file():
+                raise FileNotFoundError(f"SimpleSamplerConfig.init_state_path not found: {init_p}")
+            self.load_state_dict(json.loads(init_p.read_text(encoding="utf-8")))
+            self.inflight_uid_meta.clear()
+            self._observed_uids.clear()
+            self.global_steps = 0
+            logger.info(
+                "[SimpleSamplerEngine] Warm-started from %s: epoch_num=%d queue_rem=%d buckets=%s",
+                init_p,
+                self.epoch_num,
+                len(self.epoch_queue),
+                {b: sum(1 for t in self.tasks.values() if t.bucket == b) for b in ALL_BUCKETS},
+            )
 
     def _compute_static_arm_weights(self) -> dict[str, float]:
         """Compute static w_group(c) ~ N_c^(alpha - 1), normalized to mean=1.0 across tasks, capped."""
