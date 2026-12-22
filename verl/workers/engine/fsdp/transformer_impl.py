@@ -355,8 +355,12 @@ class FSDPEngine(BaseEngine):
                 fused_kernels_backend=fused_kernels_backend,
             )
 
-            # some parameters may not in torch_dtype
-            module.to(torch_dtype)
+            # Cast only floating-point parameters to torch_dtype so non-parameter FP32 buffers
+            # (e.g. RoPE inv_freq / original_inv_freq) are NOT downcast to bf16, which would
+            # corrupt long-context RoPE phases by up to pi radians when model_dtype="bfloat16".
+            for param in module.parameters():
+                if param.is_floating_point() and param.dtype != torch_dtype:
+                    param.data = param.data.to(dtype=torch_dtype)
 
             if self.model_config.enable_gradient_checkpointing:
                 module.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
