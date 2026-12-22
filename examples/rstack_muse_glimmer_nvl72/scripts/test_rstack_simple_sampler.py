@@ -25,6 +25,7 @@ if str(VERL_DIR) not in sys.path:
 import rstack_simple_sampler as rss  # noqa: E402
 
 DS_793 = Path("/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_6_muse15_clean793")
+DS_790 = Path("/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_6_muse15_clean790")
 DS_606 = Path("/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_5_muse15_606tasks")
 DS_PROBE = Path("/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_5_muse15_diag_probe")
 
@@ -33,6 +34,18 @@ DS_PROBE = Path("/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_5
 def clean793_catalog() -> dict[str, dict]:
     _, _, catalog = rss.load_heterogeneous_parquets([DS_793 / "train.parquet"])
     return catalog
+
+
+@pytest.fixture(scope="module")
+def clean790_catalog() -> dict[str, dict]:
+    _, _, catalog = rss.load_heterogeneous_parquets([DS_790 / "train.parquet"])
+    return catalog
+
+
+@pytest.fixture(scope="module")
+def clean790_config() -> rss.SimpleSamplerConfig:
+    raw = json.loads((DS_790 / "simple_sampler_config.json").read_text(encoding="utf-8"))
+    return rss.SimpleSamplerConfig.from_dict(raw)
 
 
 @pytest.fixture(scope="module")
@@ -420,3 +433,94 @@ def test_verl_interface_dapo_observation_and_seed_injection() -> None:
     assert metrics["simple_sampler/n_hard"] == 1.0
     assert metrics["simple_sampler/n_easy"] == 1.0
     assert metrics["simple_sampler/n_mixed"] == 791.0
+
+
+# --------------------------------------------------------------------------- #
+# 6. clean790 + robot3 Mode + Anti-Hammering + verl load_extern_type
+# --------------------------------------------------------------------------- #
+
+
+def test_clean790_robot3_integrity_and_weights(
+    clean790_catalog: dict[str, dict], clean790_config: rss.SimpleSamplerConfig
+) -> None:
+    assert len(clean790_catalog) == 790
+    assert clean790_config.group_mode == rss.GROUP_MODE_ROBOT3
+    assert clean790_config.arm_weight_cap == pytest.approx(2.0)
+
+    # All 3 Tier-2 subprocess.Popen/_QueueConn reset crashers are quarantined
+    for crasher in (
+        "agx8000__ep_2c66b75895bf97752f8b",
+        "agx8000__ep_61a7ba9673adef9ac26b",
+        "agx8000__ep_4a6e34990619eca57102",
+    ):
+        assert crasher not in clean790_catalog
+
+    eng = rss.SimpleSamplerEngine(clean790_catalog, config=clean790_config)
+    assert eng.arm_counts == {
+        rss.ROBOT_FRANKA: 337,
+        rss.ROBOT_AGILEX: 410,
+        rss.ROBOT_ARX5: 43,
+    }
+    for grp, w in eng.arm_weights.items():
+        assert 0.0 < w <= 2.0, f"Weight out of cap for {grp}: {w}"
+    assert eng.arm_weights[rss.ROBOT_ARX5] == pytest.approx(1.823827, abs=1e-4)
+    assert eng.arm_weights[rss.ROBOT_FRANKA] == pytest.approx(0.983412, abs=1e-4)
+    assert eng.arm_weights[rss.ROBOT_AGILEX] == pytest.approx(0.927233, abs=1e-4)
+
+    metrics = eng.get_metrics()
+    assert 0.41 <= metrics["simple_sampler/weight_share_franka_single"] <= 0.43
+    assert 0.47 <= metrics["simple_sampler/weight_share_agilex_bimanual"] <= 0.49
+    assert 0.09 <= metrics["simple_sampler/weight_share_arx5_bimanual"] <= 0.11
+
+    # Verify cap=2.0 strictly binds under extreme tiny-group imbalance
+    skewed = [f"robotwin__t{i}" for i in range(5)] + [f"agx8000__ep_{i:04d}" for i in range(500)]
+    eng_skew = rss.SimpleSamplerEngine(skewed, config=clean790_config)
+    assert eng_skew.arm_weights[rss.ROBOT_ARX5] == pytest.approx(2.0)
+
+
+def test_robot3_no_arx5_hammering_when_80pct_arx5_easy(
+    clean790_catalog: dict[str, dict], clean790_config: rss.SimpleSamplerConfig
+) -> None:
+    """Prove soft weights NEVER hammer remaining arx5 mixed tasks even if 80% (34/43) hit easy."""
+    eng = rss.SimpleSamplerEngine(clean790_catalog, config=clean790_config)
+    arx5_tids = sorted(t for t, e in eng.tasks.items() if e.arm == rss.ROBOT_ARX5)
+    assert len(arx5_tids) == 43
+    easy_arx5 = set(arx5_tids[:34])  # 79.1% easy
+    mixed_arx5 = set(arx5_tids) - easy_arx5  # 9 mixed tasks left
+
+    for i, tid in enumerate(sorted(easy_arx5)):
+        eng.observe_group(f"arx_easy_{i}", tid, [1.0] * 8, global_step=0)
+        assert eng.tasks[tid].bucket == rss.BUCKET_EASY
+
+    draws = Counter()
+    last_step: dict[str, int] = {}
+    gaps: list[int] = []
+    for step in range(50):
+        batch = eng.sample_tasks(32)
+        for tid, _ in batch:
+            draws[tid] += 1
+            if tid in mixed_arx5:
+                if tid in last_step:
+                    gaps.append(step - last_step[tid])
+                last_step[tid] = step
+
+    total = sum(draws.values())
+    arx5_share = sum(draws[t] for t in arx5_tids) / total
+    mixed_arx5_per_step = sum(draws[t] for t in mixed_arx5) / 50.0
+    avg_gap = sum(gaps) / max(1, len(gaps))
+
+    # Share shrinks naturally from ~9.9% down to ~3.2% instead of rigid quota hammering!
+    assert 0.015 <= arx5_share <= 0.060, f"Unexpected arx5 share when 80% easy: {arx5_share:.4f}"
+    # Only ~1.0 mixed arx5 task per step (out of 32), average repeat gap >= 7 steps!
+    assert mixed_arx5_per_step <= 2.0, f"Too many mixed arx5 draws/step: {mixed_arx5_per_step:.2f}"
+    assert avg_gap >= 7.0, f"Repeat gap too small (hammering): avg_gap={avg_gap:.2f}"
+
+
+def test_verl_load_extern_type_imports_cleanly() -> None:
+    """Guard against Python 3.12 `from __future__ import annotations` + `@dataclass` crash."""
+    from verl.utils.misc.import_utils import load_extern_type
+
+    cls = load_extern_type(str(SCRIPTS_DIR / "rstack_simple_sampler.py"), "RStackSimpleSampler")
+    assert cls.__name__ == "RStackSimpleSampler"
+    ds_cls = load_extern_type(str(SCRIPTS_DIR / "rstack_simple_sampler.py"), "HeterogeneousParquetRLHFDataset")
+    assert ds_cls.__name__ == "HeterogeneousParquetRLHFDataset"

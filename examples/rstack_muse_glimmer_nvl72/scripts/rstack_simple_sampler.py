@@ -40,6 +40,15 @@ ARM_SINGLE = "single_arm"
 ARM_TWIN = "twin_arm"
 ALL_ARMS = (ARM_SINGLE, ARM_TWIN)
 
+ROBOT_FRANKA = "franka_single"
+ROBOT_AGILEX = "agilex_bimanual"
+ROBOT_ARX5 = "arx5_bimanual"
+ALL_ROBOTS = (ROBOT_FRANKA, ROBOT_AGILEX, ROBOT_ARX5)
+
+GROUP_MODE_ARM2 = "arm2"
+GROUP_MODE_ROBOT3 = "robot3"
+VALID_GROUP_MODES = (GROUP_MODE_ARM2, GROUP_MODE_ROBOT3)
+
 BUCKET_MIXED = "mixed"
 BUCKET_HARD = "hard"
 BUCKET_EASY = "easy"
@@ -136,6 +145,47 @@ def classify_arm(task_id: str, metadata: Mapping[str, Any] | None = None) -> str
     raise ValueError(f"Cannot classify robot arm for task_id={task_id!r}, metadata={dict(meta)!r}")
 
 
+def classify_robot3(task_id: str, metadata: Mapping[str, Any] | None = None) -> str:
+    """Deterministically map a task ID / metadata into 3 robot embodiments:
+    `franka_single`, `agilex_bimanual`, or `arx5_bimanual`.
+    """
+    tid = str(task_id).strip()
+    tid_low = tid.lower()
+    if tid_low.startswith(("libero_", "robolab__")) or _RE_RU_FRANKA.match(tid):
+        return ROBOT_FRANKA
+    if tid_low.startswith("robotwin__"):
+        return ROBOT_ARX5
+    if tid_low.startswith(("agx", "robodojo__")):
+        return ROBOT_AGILEX
+
+    meta = metadata or {}
+    robot_hint = str(meta.get("robot") or meta.get("group") or "").strip().lower()
+    if robot_hint in ALL_ROBOTS:
+        return robot_hint
+    blob = " ".join(
+        str(meta.get(k) or "") for k in ("embodiment", "family", "benchmark", "suite", "data_source")
+    ).lower()
+    if any(tok in blob for tok in ("arx5", "robotwin")):
+        return ROBOT_ARX5
+    if any(tok in blob for tok in ("agilex", "piper", "robodojo")):
+        return ROBOT_AGILEX
+    if any(tok in blob for tok in ("franka", "panda", "libero", "robolab")):
+        return ROBOT_FRANKA
+    raise ValueError(f"Cannot classify robot3 embodiment for task_id={task_id!r}, metadata={dict(meta)!r}")
+
+
+def classify_group(
+    task_id: str,
+    group_mode: str = GROUP_MODE_ARM2,
+    metadata: Mapping[str, Any] | None = None,
+) -> str:
+    if group_mode == GROUP_MODE_ARM2:
+        return classify_arm(task_id, metadata)
+    if group_mode == GROUP_MODE_ROBOT3:
+        return classify_robot3(task_id, metadata)
+    raise ValueError(f"Unsupported group_mode={group_mode!r}; expected one of {VALID_GROUP_MODES}")
+
+
 def load_heterogeneous_parquets(
     parquet_paths: Sequence[str | os.PathLike[str]],
 ) -> tuple[list[list[dict[str, Any]]], dict[str, list[tuple[int, int]]], dict[str, dict[str, Any]]]:
@@ -210,6 +260,7 @@ def _rng_state_from_json(data: Sequence[Any]) -> tuple[Any, ...]:
 @dataclass
 class SimpleSamplerConfig:
     seed: int = 1337
+    group_mode: str = GROUP_MODE_ARM2
     w_mixed: float = 1.0
     w_hard: float = 0.25
     w_easy: float = 0.15
@@ -254,23 +305,30 @@ class SimpleSamplerEngine:
             if isinstance(config, SimpleSamplerConfig)
             else SimpleSamplerConfig.from_dict(config)
         )
+        if self.cfg.group_mode not in VALID_GROUP_MODES:
+            raise ValueError(
+                f"Unsupported group_mode={self.cfg.group_mode!r}; expected one of {VALID_GROUP_MODES}"
+            )
+        self.group_names: tuple[str, ...] = (
+            ALL_ROBOTS if self.cfg.group_mode == GROUP_MODE_ROBOT3 else ALL_ARMS
+        )
         self.rng = random.Random(int(self.cfg.seed))
         self.global_steps: int = 0
 
         self.tasks: dict[str, TaskEntry] = {}
         if isinstance(tasks, Mapping):
             for tid in sorted(tasks.keys()):
-                arm = classify_arm(tid, tasks[tid])
-                self.tasks[str(tid)] = TaskEntry(task_id=str(tid), arm=arm)
+                grp = classify_group(tid, self.cfg.group_mode, tasks[tid])
+                self.tasks[str(tid)] = TaskEntry(task_id=str(tid), arm=grp)
         else:
             for tid in sorted(set(str(t) for t in tasks)):
-                self.tasks[tid] = TaskEntry(task_id=tid, arm=classify_arm(tid))
+                self.tasks[tid] = TaskEntry(task_id=tid, arm=classify_group(tid, self.cfg.group_mode))
         if not self.tasks:
             raise ValueError("SimpleSamplerEngine requires at least one task")
 
         self._task_ids: tuple[str, ...] = tuple(sorted(self.tasks.keys()))
         self.arm_counts: dict[str, int] = {
-            arm: sum(1 for t in self.tasks.values() if t.arm == arm) for arm in ALL_ARMS
+            grp: sum(1 for t in self.tasks.values() if t.arm == grp) for grp in self.group_names
         }
         self.arm_weights: dict[str, float] = self._compute_static_arm_weights()
 
@@ -281,13 +339,13 @@ class SimpleSamplerEngine:
         self.counters: dict[str, int] = defaultdict(int)
 
     def _compute_static_arm_weights(self) -> dict[str, float]:
-        """Compute static w_arm(c) ~ N_c^(alpha - 1), normalized to mean=1.0 across tasks, capped."""
+        """Compute static w_group(c) ~ N_c^(alpha - 1), normalized to mean=1.0 across tasks, capped."""
         n_total = len(self.tasks)
         alpha = float(self.cfg.arm_alpha)
         cap = float(self.cfg.arm_weight_cap)
-        raw = {arm: (cnt ** (alpha - 1.0)) for arm, cnt in self.arm_counts.items() if cnt > 0}
-        mean_raw = sum(self.arm_counts[a] * raw[a] for a in raw) / float(n_total)
-        return {arm: (min(cap, raw[arm] / mean_raw) if arm in raw else 0.0) for arm in ALL_ARMS}
+        raw = {grp: (cnt ** (alpha - 1.0)) for grp, cnt in self.arm_counts.items() if cnt > 0}
+        mean_raw = sum(self.arm_counts[g] * raw[g] for g in raw) / float(n_total)
+        return {grp: (min(cap, raw[grp] / mean_raw) if grp in raw else 0.0) for grp in self.group_names}
 
     def bucket_weight(self, bucket: str) -> float:
         if bucket == BUCKET_MIXED:
@@ -383,7 +441,7 @@ class SimpleSamplerEngine:
         entry = self.tasks.get(task_id)
         self.inflight_uid_meta[str(uid)] = {
             "task_id": str(task_id),
-            "arm": entry.arm if entry is not None else classify_arm(task_id),
+            "arm": entry.arm if entry is not None else classify_group(task_id, self.cfg.group_mode),
             "dispatch_step": int(dispatch_step),
         }
 
@@ -448,8 +506,8 @@ class SimpleSamplerEngine:
     def get_metrics(self) -> dict[str, float]:
         bucket_counts = Counter(t.bucket for t in self.tasks.values())
         arm_mass = {
-            arm: sum(self.task_weight(t.task_id) for t in self.tasks.values() if t.arm == arm)
-            for arm in ALL_ARMS
+            grp: sum(self.task_weight(t.task_id) for t in self.tasks.values() if t.arm == grp)
+            for grp in self.group_names
         }
         tot_mass = max(1e-9, sum(arm_mass.values()))
         metrics: dict[str, float] = {
@@ -461,9 +519,9 @@ class SimpleSamplerEngine:
         }
         for b in ALL_BUCKETS:
             metrics[f"simple_sampler/n_{b}"] = float(bucket_counts[b])
-        for arm in ALL_ARMS:
-            metrics[f"simple_sampler/weight_share_{arm}"] = float(arm_mass[arm] / tot_mass)
-            metrics[f"simple_sampler/dispatched_{arm}"] = float(self.counters[f"dispatched_{arm}"])
+        for grp in self.group_names:
+            metrics[f"simple_sampler/weight_share_{grp}"] = float(arm_mass[grp] / tot_mass)
+            metrics[f"simple_sampler/dispatched_{grp}"] = float(self.counters[f"dispatched_{grp}"])
         return metrics
 
     def state_dict(self, global_steps: int | None = None) -> dict[str, Any]:
@@ -697,9 +755,10 @@ if _HAS_VERL:
             self.train_dataloader_it = None
 
             logger.info(
-                "[RStackSimpleSampler] Loaded %d tasks (%d rows): arms=%s, arm_weights=%s",
+                "[RStackSimpleSampler] Loaded %d tasks (%d rows): group_mode=%s, groups=%s, group_weights=%s",
                 len(self.engine.tasks),
                 self.train_dataset_size,
+                self.engine.cfg.group_mode,
                 self.engine.arm_counts,
                 {k: round(v, 4) for k, v in self.engine.arm_weights.items()},
             )

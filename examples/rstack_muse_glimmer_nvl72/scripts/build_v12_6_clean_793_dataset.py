@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
-"""Build the clean 793-task Wave-2 Muse-1.5 RL dataset:
-  /home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_6_muse15_clean793/
+"""Build the clean 790-task Wave-2 Muse-1.5 RL dataset:
+  /home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_6_muse15_clean790/
 
 Composition:
   - Base: 606 unique tasks from v12_5_muse15_606tasks/train.parquet
@@ -9,18 +9,20 @@ Composition:
       * 10 verified physics/mechanism/sub-mm SDF bugs
       * 3 verified LIBERO invisible 10cm x 10cm BDDL box traps
     -> 593 clean retained tasks
-  - Plus: 200 brand-new unseen agx8000 tasks from
+  - Plus: 197 clean unseen agx8000 tasks from
     v12_5_muse15_diag_probe/probe_val.parquet (rstack/probe_unseen_agx200),
+    after quarantining the 3 verified Tier-2 subprocess.Popen/_QueueConn.fileno()
+    reset-crash tasks (exhaustive AST scan of all 600 RU tasks -> 0 remaining!),
     expanded to 8 seeds (0..7) matching the exact schema, fleet, data_source,
     rgbd_realism, and obj_pose_rand structure of existing agx8000 rows in
     v12_5_muse15_606tasks/train.parquet.
-  - Total: 793 unique tasks (337 single_arm + 456 twin_arm).
+  - Total: 790 unique tasks (337 franka_single, 410 agilex_bimanual, 43 arx5_bimanual).
 
 Outputs:
   - train.parquet
   - val.parquet (symlink -> v12_5_muse15_606tasks/val_ood_149_clean.parquet)
   - dataset_manifest.json
-  - simple_sampler_config.json
+  - simple_sampler_config.json (group_mode=robot3, arm_alpha=0.7, arm_weight_cap=2.0)
 """
 from __future__ import annotations
 
@@ -49,9 +51,9 @@ SRC_PROBE_DIR = RUNS / "datasets/v12_5_muse15_diag_probe"
 SRC_PROBE_PQ = SRC_PROBE_DIR / "probe_val.parquet"
 SRC_PROBE_MANIFEST = SRC_PROBE_DIR / "probe_manifest.json"
 
-DST_DIR = RUNS / "datasets/v12_6_muse15_clean793"
+DST_DIR = RUNS / "datasets/v12_6_muse15_clean790"
 
-# Exact 13 verified-broken tasks from Section 5 of
+# Exact 13 verified-broken tasks in base_606 from Section 5 of
 # /home/hal-shared/yuxuan-afd/shared/runs/hal-shao/audits/muse15_active_frontier_data_quality_audit.md
 QUARANTINE_13: dict[str, str] = {
     # 10 verified physics / mechanism travel / sub-mm SDF bugs
@@ -69,9 +71,14 @@ QUARANTINE_13: dict[str, str] = {
     "libero_90/37": "LIBERO invisible 10cm x 10cm plate_right_region BDDL box (80% early-done fail)",
     "libero_10/6": "LIBERO invisible 10cm x 10cm plate_right_region BDDL box (88% early-done fail)",
     "libero_90/34": "LIBERO invisible 10cm x 10cm porcelain_mug_front_region BDDL box (75% early-done fail)",
-    # 2 verified _QueueConn.fileno() reset-crash agx8000 tasks (caught live in v12.6 S1-S5)
-    "agx8000__ep_2c66b75895bf97752f8b": "_QueueConn has no attribute fileno reset crash (100% episode_lost)",
-    "agx8000__ep_61a7ba9673adef9ac26b": "_QueueConn has no attribute fileno reset crash (100% episode_lost)",
+}
+
+# Exact 3 Tier-2 subprocess.Popen / _QueueConn.fileno() reset-crash tasks in agx200
+# (exhaustive AST scan of all 600 RU tasks in v12_6_data_and_sampler_causality_audit.md -> 0 remaining)
+QUARANTINE_AGX200_3: dict[str, str] = {
+    "agx8000__ep_2c66b75895bf97752f8b": "subprocess.Popen/_QueueConn.fileno() reset crash (100% episode_lost)",
+    "agx8000__ep_61a7ba9673adef9ac26b": "subprocess.Popen/_QueueConn.fileno() reset crash (100% episode_lost)",
+    "agx8000__ep_4a6e34990619eca57102": "subprocess.Popen/_QueueConn.fileno() reset crash (100% episode_lost)",
 }
 
 RGBD_REALISM_TRAIN = {
@@ -90,11 +97,12 @@ OPR_AGILEX_TRAIN = {
 
 SIMPLE_SAMPLER_CONFIG = {
     "seed": 1337,
+    "group_mode": "robot3",
     "w_mixed": 1.0,
     "w_hard": 0.25,
     "w_easy": 0.15,
     "arm_alpha": 0.7,
-    "arm_weight_cap": 2.5,
+    "arm_weight_cap": 2.0,
     "easy_enter_hits": 1,
     "hard_enter_hits": 1,
     "unwrap_seed_cursor": True,
@@ -142,6 +150,17 @@ def classify_arm(task_id: str) -> str:
     if fam in ("robouniverse_agilex", "robotwin_arx5", "robodojo_agilex"):
         return "twin_arm"
     raise ValueError(f"Cannot classify arm for {task_id!r} (family={fam!r})")
+
+
+def classify_robot3(task_id: str) -> str:
+    fam = classify_family(task_id)
+    if fam in ("libero_franka", "robolab_franka", "robouniverse_franka"):
+        return "franka_single"
+    if fam in ("robouniverse_agilex", "robodojo_agilex"):
+        return "agilex_bimanual"
+    if fam == "robotwin_arx5":
+        return "arx5_bimanual"
+    raise ValueError(f"Cannot classify robot3 for {task_id!r} (family={fam!r})")
 
 
 def _task_id(row: dict[str, Any]) -> str:
@@ -197,9 +216,16 @@ def main() -> None:
     canon_agx200 = {canonical_task_key(t) for t in agx200_tasks}
     assert not (canon_base & canon_agx200), f"agx200 overlaps base_606: {sorted(canon_base & canon_agx200)}"
 
-    # Build 8 seed rows (0..7) for each of the 200 agx8000 tasks matching existing agx8000 schema
+    # Quarantine the 3 verified Tier-2 subprocess.Popen/_QueueConn.fileno() reset-crash tasks in agx200
+    missing_agx_quar = sorted(set(QUARANTINE_AGX200_3) - set(agx200_tasks))
+    assert not missing_agx_quar, f"agx200 quarantine tasks missing: {missing_agx_quar}"
+    agx197_probe_rows = [r for r in agx200_probe_rows if _task_id(r) not in QUARANTINE_AGX200_3]
+    agx197_tasks = [_task_id(r) for r in agx197_probe_rows]
+    assert len(agx197_tasks) == 197, f"Expected 197 clean agx tasks, got {len(agx197_tasks)}"
+
+    # Build 8 seed rows (0..7) for each of the 197 clean agx8000 tasks matching existing agx8000 schema
     new_agx_rows: list[dict[str, Any]] = []
-    for pr in agx200_probe_rows:
+    for pr in agx197_probe_rows:
         tid = _task_id(pr)
         pr_ep = pr["extra_info"]["episode"]
         budget = int(pr_ep["options"].get("budget") or 460)
@@ -231,7 +257,7 @@ def main() -> None:
         )
 
     all_tasks = sorted({_task_id(r) for r in all_rows})
-    assert len(all_tasks) == 793, f"Expected 793 unique tasks, got {len(all_tasks)}"
+    assert len(all_tasks) == 790, f"Expected 790 unique tasks, got {len(all_tasks)}"
 
     # 3. Verify all agx8000 tasks exist on disk in mujoco_envs/ and data/tasks/
     all_agx_tasks = [t for t in all_tasks if t.startswith("agx")]
@@ -319,22 +345,24 @@ def main() -> None:
     cfg_path = DST_DIR / "simple_sampler_config.json"
     cfg_path.write_text(json.dumps(SIMPLE_SAMPLER_CONFIG, indent=2) + "\n", encoding="utf-8")
 
-    # 8. Compute family & arm breakdowns and write dataset_manifest.json
+    # 8. Compute family, arm & robot3 breakdowns and write dataset_manifest.json
     family_counts = dict(sorted(Counter(classify_family(t) for t in all_tasks).items()))
     arm_counts = dict(sorted(Counter(classify_arm(t) for t in all_tasks).items()))
+    robot3_counts = dict(sorted(Counter(classify_robot3(t) for t in all_tasks).items()))
     ds_row_counts = dict(sorted(Counter(str(r["data_source"]) for r in all_rows).items()))
 
-    # Compute expected static arm weights at alpha=0.7 for manifest transparency
+    # Compute expected static robot3 weights at alpha=0.7, cap=2.0 for manifest transparency
     alpha = SIMPLE_SAMPLER_CONFIG["arm_alpha"]
+    cap = SIMPLE_SAMPLER_CONFIG["arm_weight_cap"]
     n_total = len(all_tasks)
-    raw_w = {arm: cnt ** (alpha - 1.0) for arm, cnt in arm_counts.items()}
-    mean_raw = sum(arm_counts[a] * raw_w[a] for a in arm_counts) / n_total
-    norm_w = {a: min(SIMPLE_SAMPLER_CONFIG["arm_weight_cap"], raw_w[a] / mean_raw) for a in arm_counts}
-    total_mass = sum(arm_counts[a] * norm_w[a] for a in arm_counts)
-    expected_initial_arm_share = {a: round(arm_counts[a] * norm_w[a] / total_mass, 4) for a in arm_counts}
+    raw_w = {g: cnt ** (alpha - 1.0) for g, cnt in robot3_counts.items()}
+    mean_raw = sum(robot3_counts[g] * raw_w[g] for g in robot3_counts) / n_total
+    norm_w = {g: min(cap, raw_w[g] / mean_raw) for g in robot3_counts}
+    total_mass = sum(robot3_counts[g] * norm_w[g] for g in robot3_counts)
+    expected_initial_robot3_share = {g: round(robot3_counts[g] * norm_w[g] / total_mass, 4) for g in robot3_counts}
 
     manifest = {
-        "dataset_name": "v12_6_muse15_clean793",
+        "dataset_name": "v12_6_muse15_clean790",
         "sources": {
             "base_train_parquet": str(SRC_TRAIN_PQ),
             "val_ood_parquet": str(SRC_VAL_OOD_PQ),
@@ -344,19 +372,22 @@ def main() -> None:
         },
         "counts": {
             "base_unique_tasks": len(base_tasks),
-            "quarantined_tasks": len(QUARANTINE_13),
+            "quarantined_base_tasks": len(QUARANTINE_13),
+            "quarantined_agx200_tasks": len(QUARANTINE_AGX200_3),
             "retained_base_tasks": len(retained_tasks),
-            "added_agx200_tasks": len(agx200_tasks),
+            "added_agx197_tasks": len(agx197_tasks),
             "train_unique_tasks": len(all_tasks),
             "train_total_rows": len(all_rows),
             "val_total_rows": len(val_rows),
         },
         "family_counts": family_counts,
         "arm_counts": arm_counts,
-        "arm_static_weights_alpha07": {k: round(v, 6) for k, v in norm_w.items()},
-        "expected_initial_arm_share": expected_initial_arm_share,
+        "robot3_counts": robot3_counts,
+        "robot3_static_weights_alpha07_cap20": {k: round(v, 6) for k, v in norm_w.items()},
+        "expected_initial_robot3_share": expected_initial_robot3_share,
         "data_source_row_counts": ds_row_counts,
         "quarantined_13": QUARANTINE_13,
+        "quarantined_agx200_3": QUARANTINE_AGX200_3,
         "disk_verification": {
             "total_agx8000_tasks_checked": len(all_agx_tasks),
             "missing_mujoco_envs": 0,
@@ -365,10 +396,10 @@ def main() -> None:
         "overlap_audit": {
             "agx200_vs_base_606": 0,
             "agx200_vs_val_ood_149_clean": 0,
-            "all_793_vs_heldout47": 0,
-            "all_793_vs_val_ood_zeroshot_62": 0,
-            "all_793_vs_val_libero_40_task_seed": 0,
-            "all_793_vs_libero5_noleak_task_seed": 0,
+            "all_790_vs_heldout47": 0,
+            "all_790_vs_val_ood_zeroshot_62": 0,
+            "all_790_vs_val_libero_40_task_seed": 0,
+            "all_790_vs_libero5_noleak_task_seed": 0,
             "val_ood_149_clean_by_data_source": val_overlap_by_ds,
         },
         "simple_sampler_config_path": str(cfg_path),
@@ -381,9 +412,10 @@ def main() -> None:
     print(f"[OK] Wrote {cfg_path}")
     print(f"[OK] Wrote {manifest_path}")
     print(f"     Families: {family_counts}")
-    print(f"     Arms:     {arm_counts} (expected initial share @ alpha=0.7: {expected_initial_arm_share})")
+    print(f"     Arms:     {arm_counts}")
+    print(f"     Robot3:   {robot3_counts} (weights={manifest['robot3_static_weights_alpha07_cap20']}, share={expected_initial_robot3_share})")
     print(f"     Disk check: {len(all_agx_tasks)} agx8000 tasks verified in mujoco_envs/ & data/tasks/")
-    print(f"     Overlap: agx200 vs val_ood_149 = 0; all_793 vs heldout47/zeroshot62 = 0; LIBERO (task,seed) = 0")
+    print(f"     Overlap: agx200 vs val_ood_149 = 0; all_790 vs heldout47/zeroshot62 = 0; LIBERO (task,seed) = 0")
 
 
 if __name__ == "__main__":

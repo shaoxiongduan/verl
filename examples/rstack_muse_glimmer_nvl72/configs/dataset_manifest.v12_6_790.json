@@ -1,0 +1,145 @@
+{
+  "dataset_name": "v12_6_muse15_clean790",
+  "sources": {
+    "base_train_parquet": "/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_5_muse15_606tasks/train.parquet",
+    "val_ood_parquet": "/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_5_muse15_606tasks/val_ood_149_clean.parquet",
+    "probe_unseen_agx200_parquet": "/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_5_muse15_diag_probe/probe_val.parquet",
+    "probe_manifest": "/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_5_muse15_diag_probe/probe_manifest.json",
+    "robouniverse_dir": "/home/hal-shared/yuxuan-afd/shared/code/hal-shao/robouniverse-mujoco-v12_5_606"
+  },
+  "counts": {
+    "base_unique_tasks": 606,
+    "quarantined_base_tasks": 13,
+    "quarantined_agx200_tasks": 3,
+    "retained_base_tasks": 593,
+    "added_agx197_tasks": 197,
+    "train_unique_tasks": 790,
+    "train_total_rows": 8788,
+    "val_total_rows": 149
+  },
+  "family_counts": {
+    "libero_franka": 75,
+    "robolab_franka": 73,
+    "robotwin_arx5": 43,
+    "robouniverse_agilex": 410,
+    "robouniverse_franka": 189
+  },
+  "arm_counts": {
+    "single_arm": 337,
+    "twin_arm": 453
+  },
+  "robot3_counts": {
+    "agilex_bimanual": 410,
+    "arx5_bimanual": 43,
+    "franka_single": 337
+  },
+  "robot3_static_weights_alpha07_cap20": {
+    "agilex_bimanual": 0.927233,
+    "arx5_bimanual": 1.823827,
+    "franka_single": 0.983412
+  },
+  "expected_initial_robot3_share": {
+    "agilex_bimanual": 0.4812,
+    "arx5_bimanual": 0.0993,
+    "franka_single": 0.4195
+  },
+  "data_source_row_counts": {
+    "rstack/libero_10": 359,
+    "rstack/libero_90": 1512,
+    "rstack/libero_goal": 399,
+    "rstack/libero_object": 399,
+    "rstack/libero_spatial": 399,
+    "rstack/robouniverse_mujoco": 5720
+  },
+  "quarantined_13": {
+    "000617_press_switch": "XML 9mm slide vs 11mm verifier travel cap (51.6% mechanical travel fail)",
+    "001855_press_switch": "pump_stroke 22mm vs 26mm verifier travel cap (76.8% mechanical travel fail)",
+    "000705_pick_place": "spiky ball 6mm counter penetration hair-trigger + 3mm 48-plane wall check",
+    "000961_lid_cover": "21.4cm metal lid on 8.8cm cup (2.43x overhang tips on release)",
+    "agx8000__ep_cebe6eefcfe0b18eb4ed": "7 ping-pong balls 1.5mm tapered wall SDF + 0.1mN finger contact cap",
+    "001722_pour_transfer": "multi-condition 0.5mm SAT convex-hull clearance + 2mm cavity gauntlet",
+    "000541_lid_cover": "0.7mm cavity/shoulder clearance tolerance + 13cm hand clearance",
+    "003566_stack_unstack": "0.8mm radial excess across 960 cup rings",
+    "agx8000__ep_45b780cfe010fcb864ea": "chopsticks 1.0mm SDF + 15mN contact cap",
+    "003459_wipe_clean": "4mm grid + 0 samples >6mm penetration physical-validity failure",
+    "libero_90/37": "LIBERO invisible 10cm x 10cm plate_right_region BDDL box (80% early-done fail)",
+    "libero_10/6": "LIBERO invisible 10cm x 10cm plate_right_region BDDL box (88% early-done fail)",
+    "libero_90/34": "LIBERO invisible 10cm x 10cm porcelain_mug_front_region BDDL box (75% early-done fail)"
+  },
+  "quarantined_agx200_3": {
+    "agx8000__ep_2c66b75895bf97752f8b": "subprocess.Popen/_QueueConn.fileno() reset crash (100% episode_lost)",
+    "agx8000__ep_61a7ba9673adef9ac26b": "subprocess.Popen/_QueueConn.fileno() reset crash (100% episode_lost)",
+    "agx8000__ep_4a6e34990619eca57102": "subprocess.Popen/_QueueConn.fileno() reset crash (100% episode_lost)"
+  },
+  "disk_verification": {
+    "total_agx8000_tasks_checked": 410,
+    "missing_mujoco_envs": 0,
+    "missing_data_tasks": 0
+  },
+  "overlap_audit": {
+    "agx200_vs_base_606": 0,
+    "agx200_vs_val_ood_149_clean": 0,
+    "all_790_vs_heldout47": 0,
+    "all_790_vs_val_ood_zeroshot_62": 0,
+    "all_790_vs_val_libero_40_task_seed": 0,
+    "all_790_vs_libero5_noleak_task_seed": 0,
+    "val_ood_149_clean_by_data_source": {
+      "rstack/libero_spatial": {
+        "rows": 10,
+        "task_in_train": 10,
+        "task_seed_in_train": 0
+      },
+      "rstack/libero_object": {
+        "rows": 10,
+        "task_in_train": 10,
+        "task_seed_in_train": 0
+      },
+      "rstack/libero_goal": {
+        "rows": 10,
+        "task_in_train": 10,
+        "task_seed_in_train": 0
+      },
+      "rstack/libero_10": {
+        "rows": 10,
+        "task_in_train": 9,
+        "task_seed_in_train": 0
+      },
+      "rstack/tier1_robodojo": {
+        "rows": 12,
+        "task_in_train": 0,
+        "task_seed_in_train": 0
+      },
+      "rstack/tier1_robolab": {
+        "rows": 16,
+        "task_in_train": 16,
+        "task_seed_in_train": 16
+      },
+      "rstack/tier1_ru_agilex": {
+        "rows": 16,
+        "task_in_train": 13,
+        "task_seed_in_train": 13
+      },
+      "rstack/tier1_ru_franka": {
+        "rows": 18,
+        "task_in_train": 17,
+        "task_seed_in_train": 17
+      },
+      "rstack/heldout47_ru_franka": {
+        "rows": 7,
+        "task_in_train": 0,
+        "task_seed_in_train": 0
+      },
+      "rstack/heldout47_ru_agilex": {
+        "rows": 24,
+        "task_in_train": 0,
+        "task_seed_in_train": 0
+      },
+      "rstack/heldout47_robodojo": {
+        "rows": 16,
+        "task_in_train": 0,
+        "task_seed_in_train": 0
+      }
+    }
+  },
+  "simple_sampler_config_path": "/home/hal-shared/yuxuan-afd/shared/runs/hal-shao/datasets/v12_6_muse15_clean790/simple_sampler_config.json"
+}
