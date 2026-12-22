@@ -11,7 +11,7 @@
 #   - Algo:    Pure Dr.GRPO + token-mean + reinforce + bypass_mode + score_centering
 #              + rollout_is=token(2.0) + DAPO filter_groups(raw_reward)
 #              + exclude_cut_passes=True + ZERO OPO / ZERO length shaping / ZERO KL
-#   - Safety:  RSTACK_RAISE_ON_STOPPED=1 + upstream sync hygiene (#9195/#9196/#9197)
+#   - Safety:  RSTACK_RAISE_ON_STOPPED=hard + upstream sync hygiene (#9195/#9196/#9197)
 #              + WANDB_API_KEY scrubbed from Hydra CLI args & driver.log
 # ==============================================================================
 set -euo pipefail

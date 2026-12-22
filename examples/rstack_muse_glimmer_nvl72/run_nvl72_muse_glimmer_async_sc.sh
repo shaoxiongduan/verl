@@ -552,7 +552,7 @@ if [ "$CHECK_PARQUET_ONLY" = "1" ]; then
 fi
 
 if [ -f "$OUT/logs/driver.log" ]; then
-  chmod 600 "$OUT/logs/driver.log" 2>/dev/null || true
+  chmod 640 "$OUT/logs/driver.log" 2>/dev/null || true
 fi
 
 exec "$PY" -m verl.trainer.main_ppo "${HYDRA_ARGS[@]}"
