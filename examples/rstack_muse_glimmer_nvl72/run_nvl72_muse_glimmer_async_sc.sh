@@ -198,6 +198,8 @@ export RSTACK_RUNS="$RSTACK_RUNS"
 export RSTACK_RECORD_MODE="$RSTACK_RECORD_MODE"
 RSTACK_FLEET_MAX_USES="${RSTACK_FLEET_MAX_USES:-4}"
 export RSTACK_FLEET_MAX_USES="$RSTACK_FLEET_MAX_USES"
+RSTACK_RAISE_ON_STOPPED="${RSTACK_RAISE_ON_STOPPED:-0}"
+export RSTACK_RAISE_ON_STOPPED="$RSTACK_RAISE_ON_STOPPED"
 export VERL_FILE_LOGGER_PATH="$OUT/metrics.jsonl"
 export TENSORBOARD_DIR="$OUT/tensorboard"
 export TOKENIZERS_PARALLELISM=false
@@ -207,7 +209,13 @@ fi
 if [ -z "${WANDB_API_KEY:-}" ] && [ -f "$RUNS/.wandb_key" ]; then
   export WANDB_API_KEY="$(cat "$RUNS/.wandb_key")"
 fi
-if [ -n "${WANDB_API_KEY:-}" ] && [ "${WANDB_MODE:-}" != "disabled" ]; then
+HAS_WANDB_AUTH=0
+if [ -n "${WANDB_API_KEY:-}" ]; then
+  HAS_WANDB_AUTH=1
+elif [ -f "${HOME:-}/.netrc" ] && grep -q "machine api.wandb.ai" "${HOME:-}/.netrc" 2>/dev/null; then
+  HAS_WANDB_AUTH=1
+fi
+if [ "$HAS_WANDB_AUTH" = "1" ] && [ "${WANDB_MODE:-}" != "disabled" ]; then
   export WANDB_MODE="${WANDB_MODE:-online}"
   LOGGER="${LOGGER:-[\"console\",\"file\",\"tensorboard\",\"wandb\"]}"
 else
@@ -236,7 +244,9 @@ if [ -n "${TQ_PIXEL_VALUES_DTYPE:-}" ]; then
   )
 fi
 
-mkdir -p "$OUT/ckpt" "$OUT/tensorboard" "$RSTACK_RUNS" "$HF_MODULES_CACHE" "$TRITON_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"
+if [ "$DRY_RUN_HYDRA" != "1" ]; then
+  mkdir -p "$OUT/ckpt" "$OUT/tensorboard" "$RSTACK_RUNS" "$HF_MODULES_CACHE" "$TRITON_CACHE_DIR" "$FLASHINFER_WORKSPACE_BASE"
+fi
 cd "$R"
 
 KV_ROLLOUT_ARGS=()
@@ -491,6 +501,7 @@ HYDRA_ARGS=(
   "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_RUNS=$RSTACK_RUNS"
   "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_RECORD_MODE=$RSTACK_RECORD_MODE"
   "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_FLEET_MAX_USES='$RSTACK_FLEET_MAX_USES'"
+  "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_RAISE_ON_STOPPED='$RSTACK_RAISE_ON_STOPPED'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_MNNVL_ENABLE='$NCCL_MNNVL_ENABLE'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_CUMEM_ENABLE='1'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_LAUNCH_ORDER_IMPLICIT='1'"
@@ -499,7 +510,8 @@ HYDRA_ARGS=(
   "+ray_kwargs.ray_init.runtime_env.env_vars.PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
   "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH=$OUT/metrics.jsonl"
   "+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_MODE=$WANDB_MODE"
-  ${WANDB_API_KEY:+"+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_API_KEY=$WANDB_API_KEY"}
+  # Security: NEVER pass WANDB_API_KEY in Hydra runtime_env.env_vars (verl prints Hydra config to driver.log).
+  # wandb reads WANDB_API_KEY from the raylet/driver process env (set via _prep_node_env / shell export) or ~/.netrc.
   trainer.v1.trainer_mode=separate_async
   trainer.v1.separate_async.parameter_sync_step="$PARAM_SYNC_STEP"
   trainer.v1.separate_async.watermark_batches="$WATERMARK_BATCHES"
@@ -537,6 +549,10 @@ echo "[startup-check] MODEL=$MODEL | R=$R (git=$R_GIT_SHA) | ROBOUNIVERSE_SRC=$R
 
 if [ "$CHECK_PARQUET_ONLY" = "1" ]; then
   exit 0
+fi
+
+if [ -f "$OUT/logs/driver.log" ]; then
+  chmod 600 "$OUT/logs/driver.log" 2>/dev/null || true
 fi
 
 exec "$PY" -m verl.trainer.main_ppo "${HYDRA_ARGS[@]}"

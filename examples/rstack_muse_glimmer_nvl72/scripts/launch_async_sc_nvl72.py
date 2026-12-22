@@ -62,6 +62,15 @@ def _prep_node_env(omp_threads: int = 1, liger_rope_impl: str = "nvidia-triton")
         "NCCL_LAUNCH_ORDER_IMPLICIT": "1",
         "PYTORCH_CUDA_ALLOC_CONF": "expandable_segments:True",
     })
+    # Propagate WANDB_API_KEY via raylet process env (NOT Hydra CLI args) so TaskRunnerV1
+    # can log online without leaking the secret into Hydra config or driver.log.
+    wandb_key = os.environ.get("WANDB_API_KEY", "").strip()
+    if not wandb_key:
+        wandb_key_file = Path(f"{RUNS}/.wandb_key")
+        if wandb_key_file.is_file():
+            wandb_key = wandb_key_file.read_text().strip()
+    if wandb_key:
+        env["WANDB_API_KEY"] = wandb_key
     Path("/var/tmp/hal-shao-driver-lib").mkdir(parents=True, exist_ok=True)
     Path("/var/tmp/hal-shao-triton").mkdir(parents=True, exist_ok=True)
     Path("/var/tmp/hal-shao-flashinfer").mkdir(parents=True, exist_ok=True)
@@ -213,6 +222,7 @@ def _build_train_env(
         "BUCKET_MB": str(cfg["bucket_mb"]),
         "TQ_STORAGE_UNITS": str(cfg["tq_storage_units"]),
         "RSTACK_FLEET_MAX_USES": str(cfg["fleet_max_uses"]),
+        "RSTACK_RAISE_ON_STOPPED": str(cfg.get("raise_on_stopped", "0")),
         "USE_LIGER": str(cfg.get("use_liger", "True")),
         "LIGER_KERNEL_IMPL_ROPE": str(cfg.get("liger_rope_impl", "nvidia-triton")),
         "DFLASH_K": str(cfg.get("dflash_k", 8)),
@@ -357,6 +367,7 @@ def run_head_node(
                 "ray.shutdown()"
             )
             with open(driver_log, "w") as dlf:
+                os.chmod(driver_log, 0o600)
                 subprocess.run([py_bin, "-c", wait_py], env=wait_env, stdout=dlf, stderr=subprocess.STDOUT, check=True)
                 train_env = _build_train_env(env, cfg, ray_address=f"{head_ip}:{port}", dry_run=False)
                 run_sh = str(cfg["run_script"])
@@ -502,6 +513,7 @@ def main():
     ap.add_argument("--bucket-mb", type=int, default=1024)
     ap.add_argument("--tq-storage-units", type=int, default=8)
     ap.add_argument("--fleet-max-uses", type=int, default=0)
+    ap.add_argument("--raise-on-stopped", default="0", help="RSTACK_RAISE_ON_STOPPED env var (0|1)")
     ap.add_argument("--use-liger", default="True", help="actor_rollout_ref.model.use_liger (True/False)")
     ap.add_argument("--liger-rope-impl", default="nvidia-triton", help="LIGER_KERNEL_IMPL_ROPE env pin")
     ap.add_argument("--dflash-k", type=int, default=8, help="DFlash-2 num_speculative_tokens (0 disables)")
@@ -647,6 +659,7 @@ def main():
         "bucket_mb": args.bucket_mb,
         "tq_storage_units": args.tq_storage_units,
         "fleet_max_uses": args.fleet_max_uses,
+        "raise_on_stopped": args.raise_on_stopped,
         "use_liger": args.use_liger,
         "liger_rope_impl": args.liger_rope_impl,
         "dflash_k": args.dflash_k,
