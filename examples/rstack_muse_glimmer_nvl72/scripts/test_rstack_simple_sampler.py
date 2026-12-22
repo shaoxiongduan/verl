@@ -524,3 +524,47 @@ def test_verl_load_extern_type_imports_cleanly() -> None:
     assert cls.__name__ == "RStackSimpleSampler"
     ds_cls = load_extern_type(str(SCRIPTS_DIR / "rstack_simple_sampler.py"), "HeterogeneousParquetRLHFDataset")
     assert ds_cls.__name__ == "HeterogeneousParquetRLHFDataset"
+
+
+def test_clean790_family5_rebalanced_and_anti_hammering(clean790_catalog: dict[str, dict]) -> None:
+    cfg = rss.SimpleSamplerConfig.from_dict(
+        json.loads((DS_790 / "simple_sampler_config.v12_8_family5.json").read_text(encoding="utf-8"))
+    )
+    assert cfg.group_mode == rss.GROUP_MODE_FAMILY5
+    assert cfg.arm_alpha == pytest.approx(0.5)
+    assert cfg.arm_weight_cap == pytest.approx(2.0)
+
+    eng = rss.SimpleSamplerEngine(clean790_catalog, config=cfg)
+    assert eng.arm_counts == {
+        rss.FAM_LIBERO: 75,
+        rss.FAM_ROBOLAB: 73,
+        rss.FAM_RU_FRANKA: 189,
+        rss.FAM_RU_AGILEX: 410,
+        rss.FAM_ROBOTWIN: 43,
+    }
+    for grp, w in eng.arm_weights.items():
+        assert 0.0 < w <= 2.0, f"Weight out of cap for {grp}: {w}"
+    m = eng.get_metrics()
+    assert 0.34 <= m["simple_sampler/weight_share_robouniverse_agilex"] <= 0.365
+    assert 0.23 <= m["simple_sampler/weight_share_robouniverse_franka"] <= 0.25
+    assert 0.14 <= m["simple_sampler/weight_share_libero_franka"] <= 0.16
+    assert 0.14 <= m["simple_sampler/weight_share_robolab_franka"] <= 0.16
+    assert 0.10 <= m["simple_sampler/weight_share_robotwin_arx5"] <= 0.12
+
+    # 80% of robotwin_arx5 hits easy -> share shrinks smoothly with ZERO hammering
+    arx5 = sorted(t for t, e in eng.tasks.items() if e.arm == rss.FAM_ROBOTWIN)
+    for i, tid in enumerate(arx5[:34]):
+        eng.observe_group(f"f5_easy_{i}", tid, [1.0] * 8, global_step=0)
+    mixed_arx5 = set(arx5[34:])
+    draws = Counter()
+    last_step: dict[str, int] = {}
+    gaps: list[int] = []
+    for step in range(50):
+        for tid, _ in eng.sample_tasks(32):
+            draws[tid] += 1
+            if tid in mixed_arx5:
+                if tid in last_step:
+                    gaps.append(step - last_step[tid])
+                last_step[tid] = step
+    assert (sum(draws[t] for t in mixed_arx5) / 50.0) <= 2.0
+    assert (sum(gaps) / max(1, len(gaps))) >= 6.5

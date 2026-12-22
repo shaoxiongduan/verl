@@ -1,0 +1,12 @@
+{
+  "seed": 1337,
+  "group_mode": "family5",
+  "w_mixed": 1.0,
+  "w_hard": 0.25,
+  "w_easy": 0.15,
+  "arm_alpha": 0.5,
+  "arm_weight_cap": 2.0,
+  "easy_enter_hits": 1,
+  "hard_enter_hits": 1,
+  "unwrap_seed_cursor": true
+}

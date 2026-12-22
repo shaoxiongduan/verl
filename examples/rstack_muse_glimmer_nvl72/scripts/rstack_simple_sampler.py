@@ -45,9 +45,17 @@ ROBOT_AGILEX = "agilex_bimanual"
 ROBOT_ARX5 = "arx5_bimanual"
 ALL_ROBOTS = (ROBOT_FRANKA, ROBOT_AGILEX, ROBOT_ARX5)
 
+FAM_LIBERO = "libero_franka"
+FAM_ROBOLAB = "robolab_franka"
+FAM_RU_FRANKA = "robouniverse_franka"
+FAM_RU_AGILEX = "robouniverse_agilex"
+FAM_ROBOTWIN = "robotwin_arx5"
+ALL_FAMILIES5 = (FAM_LIBERO, FAM_ROBOLAB, FAM_RU_FRANKA, FAM_RU_AGILEX, FAM_ROBOTWIN)
+
 GROUP_MODE_ARM2 = "arm2"
 GROUP_MODE_ROBOT3 = "robot3"
-VALID_GROUP_MODES = (GROUP_MODE_ARM2, GROUP_MODE_ROBOT3)
+GROUP_MODE_FAMILY5 = "family5"
+VALID_GROUP_MODES = (GROUP_MODE_ARM2, GROUP_MODE_ROBOT3, GROUP_MODE_FAMILY5)
 
 BUCKET_MIXED = "mixed"
 BUCKET_HARD = "hard"
@@ -174,6 +182,30 @@ def classify_robot3(task_id: str, metadata: Mapping[str, Any] | None = None) -> 
     raise ValueError(f"Cannot classify robot3 embodiment for task_id={task_id!r}, metadata={dict(meta)!r}")
 
 
+def classify_family5(task_id: str, metadata: Mapping[str, Any] | None = None) -> str:
+    """Deterministically map a task ID / metadata into 5 benchmark/robot families:
+    `libero_franka`, `robolab_franka`, `robouniverse_franka`, `robouniverse_agilex`, `robotwin_arx5`.
+    """
+    tid = str(task_id).strip()
+    tid_low = tid.lower()
+    if tid_low.startswith("libero_"):
+        return FAM_LIBERO
+    if tid_low.startswith("robolab__"):
+        return FAM_ROBOLAB
+    if _RE_RU_FRANKA.match(tid):
+        return FAM_RU_FRANKA
+    if tid_low.startswith("robotwin__"):
+        return FAM_ROBOTWIN
+    if tid_low.startswith(("agx", "robodojo__")):
+        return FAM_RU_AGILEX
+
+    meta = metadata or {}
+    hint = str(meta.get("family") or meta.get("group") or "").strip().lower()
+    if hint in ALL_FAMILIES5:
+        return hint
+    raise ValueError(f"Cannot classify family5 for task_id={task_id!r}, metadata={dict(meta)!r}")
+
+
 def classify_group(
     task_id: str,
     group_mode: str = GROUP_MODE_ARM2,
@@ -183,6 +215,8 @@ def classify_group(
         return classify_arm(task_id, metadata)
     if group_mode == GROUP_MODE_ROBOT3:
         return classify_robot3(task_id, metadata)
+    if group_mode == GROUP_MODE_FAMILY5:
+        return classify_family5(task_id, metadata)
     raise ValueError(f"Unsupported group_mode={group_mode!r}; expected one of {VALID_GROUP_MODES}")
 
 
@@ -309,9 +343,12 @@ class SimpleSamplerEngine:
             raise ValueError(
                 f"Unsupported group_mode={self.cfg.group_mode!r}; expected one of {VALID_GROUP_MODES}"
             )
-        self.group_names: tuple[str, ...] = (
-            ALL_ROBOTS if self.cfg.group_mode == GROUP_MODE_ROBOT3 else ALL_ARMS
-        )
+        if self.cfg.group_mode == GROUP_MODE_FAMILY5:
+            self.group_names = ALL_FAMILIES5
+        elif self.cfg.group_mode == GROUP_MODE_ROBOT3:
+            self.group_names = ALL_ROBOTS
+        else:
+            self.group_names = ALL_ARMS
         self.rng = random.Random(int(self.cfg.seed))
         self.global_steps: int = 0
 
