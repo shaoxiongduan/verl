@@ -237,7 +237,7 @@ def patch_vllm_muse_glimmer_ij_pos_encoding() -> bool:
     orig_init = getattr(MuseGlimmerVisionEncoder, "__init__", None)
     if orig_layout is None or orig_init is None:
         return False
-    if getattr(orig_layout, "_verl_ij_pos_patched", False):
+    if getattr(orig_layout, "_verl_ij_pos_patched", False) or getattr(orig_layout, "_muse15_ij_patched", False):
         return True
     try:
         if "use_ij_pos_encoding" in inspect.getsource(orig_layout):
@@ -260,6 +260,7 @@ def patch_vllm_muse_glimmer_ij_pos_encoding() -> bool:
         return orig_layout(self, grid_height, grid_width)
 
     patched_layout._verl_ij_pos_patched = True
+    patched_layout._muse15_ij_patched = True
     MuseGlimmerVisionEncoder.__init__ = patched_init
     MuseGlimmerVisionEncoder._get_pos_emb_layout = patched_layout
     return True

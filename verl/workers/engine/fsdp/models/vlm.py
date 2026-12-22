@@ -108,6 +108,7 @@ def _patch_muse_glimmer_ij_pos_encoding(hf_mod) -> None:
         return original_forward(self, pixel_values, grid_thw=grid_thw[:, [0, 2, 1]], **kwargs)
 
     wrapped_forward._verl_ij_pos_patched = True
+    wrapped_forward._muse15_ij_patched = True
     embedder_cls.forward = wrapped_forward
     print("Monkey patch MuseGlimmerVisionPatchEmbedder.forward for use_ij_pos_encoding.")
 

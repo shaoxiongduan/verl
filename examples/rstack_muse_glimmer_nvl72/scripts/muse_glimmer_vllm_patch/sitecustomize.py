@@ -19,7 +19,12 @@ def _patch_vllm_muse_glimmer(mod) -> None:
         return
     orig_layout = getattr(enc_cls, "_get_pos_emb_layout", None)
     orig_init = getattr(enc_cls, "__init__", None)
-    if orig_layout is None or orig_init is None or getattr(orig_layout, "_muse15_ij_patched", False):
+    if (
+        orig_layout is None
+        or orig_init is None
+        or getattr(orig_layout, "_muse15_ij_patched", False)
+        or getattr(orig_layout, "_verl_ij_pos_patched", False)
+    ):
         return
     try:
         if "use_ij_pos_encoding" in inspect.getsource(orig_layout):
@@ -40,6 +45,7 @@ def _patch_vllm_muse_glimmer(mod) -> None:
         return orig_layout(self, grid_height, grid_width)
 
     patched_layout._muse15_ij_patched = True
+    patched_layout._verl_ij_pos_patched = True
     enc_cls.__init__ = patched_init
     enc_cls._get_pos_emb_layout = patched_layout
 

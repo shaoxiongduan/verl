@@ -1275,3 +1275,72 @@ def test_score_centering_loss_rejects_missing_correction():
     config = _actor_config(RolloutCorrectionConfig.bypass_pg_token_tis_sc())
     with pytest.raises(RuntimeError, match="logits processor did not run"):
         score_centering_ppo_loss(config, model_output={"log_probs": torch.zeros(1, 2)}, data=None)
+
+
+def test_ppo_loss_support_mode_uses_unshifted_log_probs_for_kl_penalty():
+    """BUG-3c regression: when top_p < 1.0 shifts log_probs by sc_log_support_mass for PG,
+    kl_penalty must still compare unshifted full-vocab log_probs against ref_log_prob."""
+    torch.manual_seed(7)
+    vocab, k = 9, 4
+    prompts = torch.tensor([[0, 5, 6], [7, 8, 1]])
+    responses = torch.tensor([[1, 2, 0], [3, 4, 5]])
+    attention_mask = torch.tensor([[0, 1, 1, 1, 1, 0], [1, 1, 1, 1, 1, 1]])
+    response_mask = attention_mask[:, 3:]
+    advantages = torch.randn(2, 3)
+    data = TensorDict(
+        {
+            "prompts": prompts,
+            "responses": responses,
+            "input_ids": torch.cat([prompts, responses], dim=1),
+            "attention_mask": attention_mask,
+            "response_mask": response_mask,
+            "position_ids": (attention_mask.cumsum(-1) - 1).clamp_min(0),
+            "advantages": advantages,
+        },
+        batch_size=[2],
+    )
+    tu.assign_non_tensor(data, dp_size=1, batch_num_tokens=int(response_mask.sum()), global_batch_size=2)
+    data = left_right_2_no_padding(data)
+    cu_seqlens = data["input_ids"].offsets()
+    nnz = int(cu_seqlens[-1])
+    logits = torch.randn(nnz, vocab) * 2
+    next_ids = torch.roll(data["input_ids"].values(), shifts=-1)
+    logits[torch.arange(nnz), next_ids] = logits.max(-1).values + 2
+    topk_ids, topk_log_probs = _truncated_head(torch.log_softmax(logits, dim=-1), top_p=0.7, k=k)
+    in_support = _support_mask(topk_ids, topk_log_probs, vocab)
+    data["rollout_topk_ids"] = torch.nested.nested_tensor_from_jagged(topk_ids, cu_seqlens)
+    data["rollout_topk_log_probs"] = torch.nested.nested_tensor_from_jagged(topk_log_probs, cu_seqlens)
+    data["rollout_support_complete"] = torch.nested.nested_tensor_from_jagged(
+        torch.ones(nnz, dtype=torch.bool), cu_seqlens
+    )
+
+    log_p = torch.log_softmax(logits, dim=-1)
+    log_support_mass = log_p.masked_fill(~in_support, float("-inf")).logsumexp(-1)
+    assert (log_support_mass < -1e-3).any(), "expected nontrivial support mass truncation"
+    full_vocab = log_p.gather(-1, next_ids.unsqueeze(-1)).squeeze(-1)
+    old_log_probs = torch.nested.nested_tensor_from_jagged(full_vocab - log_support_mass, cu_seqlens)
+    ref_log_probs = torch.nested.nested_tensor_from_jagged(full_vocab.detach(), cu_seqlens)
+    data["old_log_probs"] = no_padding_2_padding(old_log_probs, data)
+    data["ref_log_prob"] = no_padding_2_padding(ref_log_probs, data)
+
+    config = _actor_config(
+        _support_rollout_correction(rollout_is="token", rollout_is_threshold=2.0),
+        use_kl_loss=True,
+        kl_loss_coef=0.1,
+        kl_loss_type="low_var_kl",
+    )
+
+    logits_ = logits.clone().requires_grad_(True)
+    full_vocab_ = torch.log_softmax(logits_, dim=-1).gather(-1, next_ids.unsqueeze(-1)).squeeze(-1)
+    orig_nested = torch.nested.nested_tensor_from_jagged(full_vocab_, cu_seqlens)
+    model_output = {"log_probs": orig_nested}
+    hook = score_centering_ppo_loss(config, student_logits=logits_.unsqueeze(0), data=data)
+    model_output.update(
+        {key: torch.nested.nested_tensor_from_jagged(value.squeeze(0), cu_seqlens) for key, value in hook.items()}
+    )
+    _, metrics = score_centering_ppo_loss(config, model_output=model_output, data=data)
+    # Caller's model_output dict and log_probs tensor are preserved untouched
+    assert model_output["log_probs"] is orig_nested
+    assert "sc_log_support_mass" in model_output
+    # Since policy == ref on full vocab, KL must be ~0 (not shifted by sc_log_support_mass!)
+    assert abs(float(metrics["kl_loss"].aggregate())) < 1e-6

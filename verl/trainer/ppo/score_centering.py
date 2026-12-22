@@ -604,6 +604,7 @@ def score_centering_ppo_loss(
         # nest each output on its own offsets, so the shift is applied to the flat values
         model_output = dict(model_output)
         log_probs, log_support_mass = model_output["log_probs"], model_output.pop("sc_log_support_mass")
+        model_output["raw_log_probs"] = log_probs
         model_output["log_probs"] = torch.nested.nested_tensor_from_jagged(
             log_probs.values() - log_support_mass.values(), log_probs.offsets()
         )
