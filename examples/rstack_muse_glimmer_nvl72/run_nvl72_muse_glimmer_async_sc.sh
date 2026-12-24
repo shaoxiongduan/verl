@@ -107,6 +107,7 @@ DATA_SHUFFLE="${DATA_SHUFFLE:-False}"
 VAL_N="${VAL_N:-2}"
 VAL_TOP_P="${VAL_TOP_P:-1.0}"
 RSTACK_RECORD_MODE="${RSTACK_RECORD_MODE:-sample}"
+RSTACK_MAX_CALLS="${RSTACK_MAX_CALLS:-}"
 
 # Length control & OPO knobs
 EXCLUDE_CUT_PASSES="${EXCLUDE_CUT_PASSES:-True}"
@@ -505,6 +506,7 @@ HYDRA_ARGS=(
   "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_RECORD_MODE=$RSTACK_RECORD_MODE"
   "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_FLEET_MAX_USES='$RSTACK_FLEET_MAX_USES'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_RAISE_ON_STOPPED='$RSTACK_RAISE_ON_STOPPED'"
+  ${RSTACK_MAX_CALLS:+"+ray_kwargs.ray_init.runtime_env.env_vars.RSTACK_MAX_CALLS='$RSTACK_MAX_CALLS'"}
   "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_MNNVL_ENABLE='$NCCL_MNNVL_ENABLE'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_CUMEM_ENABLE='1'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.NCCL_LAUNCH_ORDER_IMPLICIT='1'"
