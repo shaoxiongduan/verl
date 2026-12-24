@@ -512,7 +512,7 @@ HYDRA_ARGS=(
   "+ray_kwargs.ray_init.runtime_env.env_vars.TOKENIZERS_PARALLELISM='false'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
   "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH=$OUT/metrics.jsonl"
-  "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_WORKLOAD_LINEAR_COEF=$VERL_WORKLOAD_LINEAR_COEF"
+  "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_WORKLOAD_LINEAR_COEF='$VERL_WORKLOAD_LINEAR_COEF'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_MODE=$WANDB_MODE"
   # Security: NEVER pass WANDB_API_KEY in Hydra runtime_env.env_vars (verl prints Hydra config to driver.log).
   # wandb reads WANDB_API_KEY from the raylet/driver process env (set via _prep_node_env / shell export) or ~/.netrc.
