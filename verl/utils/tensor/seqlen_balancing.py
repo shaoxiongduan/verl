@@ -14,6 +14,7 @@
 
 import copy
 import heapq
+import os
 from itertools import chain
 
 import torch
@@ -30,8 +31,9 @@ def calculate_workload(seqlen_list: torch.Tensor) -> torch.Tensor:
     Estimates FLOPs for dense transformer blocks based on sequence length using
     the formula: FLOPs ≈ 12 * hidden_size² * seqlen + 2 * hidden_size * seqlen²
 
-    The constants are calibrated for a 7B model (hidden_size=4096), yielding:
-    workload ∝ 24576 * seqlen + seqlen²
+    The default constant (24576) is calibrated for a 7B full-attention model
+    (hidden_size=4096). Set env ``VERL_WORKLOAD_LINEAR_COEF`` for other models
+    (e.g. ``497000`` for Muse-Glimmer-1.5-30B with H=6656 and 3:1 SWA-2048).
 
     Args:
         seqlen_list: Sequence lengths as a tensor.
@@ -43,7 +45,10 @@ def calculate_workload(seqlen_list: torch.Tensor) -> torch.Tensor:
         The returned values are relative workloads, not actual FLOP counts.
         Useful for balancing computation across data parallel ranks.
     """
-    return 24576 * seqlen_list + seqlen_list**2
+    linear_coef = int(os.environ.get("VERL_WORKLOAD_LINEAR_COEF", "24576"))
+    if isinstance(seqlen_list, torch.Tensor) and not seqlen_list.is_floating_point():
+        seqlen_list = seqlen_list.to(torch.int64)
+    return linear_coef * seqlen_list + seqlen_list**2
 
 
 def karmarkar_karp(seqlen_list: list[int], k_partitions: int, equal_size: bool) -> list[list[int]]:

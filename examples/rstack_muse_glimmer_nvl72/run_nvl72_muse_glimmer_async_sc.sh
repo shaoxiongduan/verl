@@ -75,6 +75,8 @@ OPTIM_OFFLOAD="${OPTIM_OFFLOAD:-False}"
 ASYNC_ACT_OFFLOAD="${ASYNC_ACT_OFFLOAD:-False}"
 FSDP_MODEL_DTYPE="${FSDP_MODEL_DTYPE:-fp32}"
 RESHARD_AFTER_FORWARD="${RESHARD_AFTER_FORWARD:-True}"
+FSDP_FORWARD_PREFETCH="${FSDP_FORWARD_PREFETCH:-False}"
+VERL_WORKLOAD_LINEAR_COEF="${VERL_WORKLOAD_LINEAR_COEF:-24576}"
 PAD_TO_LEN="${PAD_TO_LEN:-False}"
 ATTN_IMPL="${ATTN_IMPL:-flash_attention_4}"
 KV_CACHE_DTYPE="${KV_CACHE_DTYPE:-auto}"
@@ -411,6 +413,7 @@ HYDRA_ARGS=(
   actor_rollout_ref.actor.fsdp_config.model_dtype="$FSDP_MODEL_DTYPE"
   actor_rollout_ref.actor.fsdp_config.dtype=bfloat16
   actor_rollout_ref.actor.fsdp_config.reshard_after_forward="$RESHARD_AFTER_FORWARD"
+  actor_rollout_ref.actor.fsdp_config.forward_prefetch="$FSDP_FORWARD_PREFETCH"
   actor_rollout_ref.actor.fsdp_config.param_offload="$PARAM_OFFLOAD"
   actor_rollout_ref.actor.fsdp_config.optimizer_offload="$OPTIM_OFFLOAD"
   actor_rollout_ref.actor.fsdp_config.ulysses_sequence_parallel_size="$SP"
@@ -509,6 +512,7 @@ HYDRA_ARGS=(
   "+ray_kwargs.ray_init.runtime_env.env_vars.TOKENIZERS_PARALLELISM='false'"
   "+ray_kwargs.ray_init.runtime_env.env_vars.PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True"
   "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_FILE_LOGGER_PATH=$OUT/metrics.jsonl"
+  "+ray_kwargs.ray_init.runtime_env.env_vars.VERL_WORKLOAD_LINEAR_COEF=$VERL_WORKLOAD_LINEAR_COEF"
   "+ray_kwargs.ray_init.runtime_env.env_vars.WANDB_MODE=$WANDB_MODE"
   # Security: NEVER pass WANDB_API_KEY in Hydra runtime_env.env_vars (verl prints Hydra config to driver.log).
   # wandb reads WANDB_API_KEY from the raylet/driver process env (set via _prep_node_env / shell export) or ~/.netrc.
